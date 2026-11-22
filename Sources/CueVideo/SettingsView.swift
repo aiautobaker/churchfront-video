@@ -57,7 +57,7 @@ enum SetupPage: String, CaseIterable, Identifiable {
         case .switcher: return nil
         case .sources: return "Keys 1 to 9 and 0 pick the tiles in this order. Leave the name blank to use the camera's name or the switcher's. Until any are added, the row shows every camera. For graphics or lyrics, choose the NDI source showing the same picture (in Churchfront Screens, add an NDI output to that screen) so the tile and the Next and Live monitors show it."
         case .keys: return "Upstream keys cut on and off; DSKs fade at their own rate. Choose an NDI preview with alpha (in Churchfront Screens, send the lower thirds screen to NDI with alpha) to see the key laid over the Next and Live pictures."
-        case .cameras: return "Canon (HTTP) works with no camera settings, reports where the camera points, and shows the presets saved on the camera. Most other cameras speak VISCA over IP (UDP 52381); PTZOptics also takes VISCA over TCP (5678). Set the switcher input each camera is plugged into, so putting it on Next lets the operator move it."
+        case .cameras: return "Canon (HTTP) works with no camera settings, reports where the camera points, and shows the presets saved on the camera. PTZOptics cameras: pick PTZOptics (VISCA TCP, port 5678), or VISCA UDP (port 1259) if TCP is turned off on the camera; set an NDI picture for its switcher input to see it here. Sony, BirdDog and most other cameras speak VISCA over IP (UDP 52381). Set the switcher input each camera is plugged into, so putting it on Next lets the operator move it."
         case .tracking: return "Track (under the joystick) makes a Canon camera follow a person, using its preview picture. It frames them as a shoulders-up, waist-up or full-length follow shot: eyes near the upper third, headroom to suit the shot, lead room on the side they face or walk toward, and gentle eased moves. Zooming by hand keeps tracking and holds the new size. Moving the joystick, a shot or a preset hands the camera back."
         case .assistant: return "Connecting adds Churchfront Video to the Claude desktop app on this Mac. Claude can then find your switcher and cameras on the network, set them up with you, and run the switcher when you ask. It checks with you before changing anything live. Claude for Mac is free from claude.ai/download."
         case .file: return "The file is plain JSON. You, the system owner or Claude can edit it directly; Churchfront Video picks up changes within a second. A copy of the last setup that loaded cleanly is kept beside it."
@@ -601,7 +601,9 @@ enum StatusReport {
         let s = b.atem.state
         let input = c.atemInput.map { "\(s.inputs[$0]?.long ?? "input \($0)") (input \($0))" } ?? "not set"
         let picture: String = {
-            guard c.proto == .canonXC else { return "Not available for VISCA cameras" }
+            guard c.proto == .canonXC else {
+                return b.store.ndi(c.atemInput).map { "NDI: \($0)" } ?? "None. Set an NDI picture for its switcher input"
+            }
             switch CanonFeedHub.shared.isLive(c) {
             case .some(true): return "Coming in (Canon video.cgi, motion JPEG)"
             case .some(false): return "Connecting or stopped"

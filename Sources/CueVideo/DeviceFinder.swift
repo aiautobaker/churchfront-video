@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import Network
 
 /// Finds the switcher and cameras on this Mac's network, so a church's assistant (or a
 /// person in Setup) never has to look up an IP address. Three passes, run together:
@@ -7,6 +8,7 @@ import Darwin
 /// - ATEM switchers: the ATEM hello packet (UDP 9910) to every address on each local /24.
 ///   Every ATEM answers it, whatever its firmware, with no Bonjour needed.
 /// - Canon PTZ cameras: Canon's HTTP control page (/-wvhttp-01-/info.cgi) on the same addresses.
+/// - PTZOptics and other VISCA-over-TCP cameras: anything taking a connection on port 5678.
 /// - Everything that announces itself: Bonjour for NDI sources (PTZOptics, BirdDog and most
 ///   NDI cameras), Blackmagic devices and web pages, with each one's address.
 ///
@@ -36,6 +38,15 @@ enum DeviceFinder {
             }.resume()
         }
 
+        let viscaQueue = DispatchQueue(label: "cuevideo.find.visca")
+        for host in nets.flatMap(hosts(in:)) {
+            group.enter()
+            probeVISCA(host, wait: seconds - 0.5, queue: viscaQueue) { open in
+                if open { add(Found(kind: "VISCA camera, likely PTZOptics (proto rawTCP)", name: "VISCA camera", host: host)) }
+                group.leave()
+            }
+        }
+
         group.enter()
         DispatchQueue.main.async {
             let b = Bonjour(types: ["_ndi._tcp.", "_blackmagic._tcp.", "_http._tcp."])
@@ -44,7 +55,7 @@ enum DeviceFinder {
         }
 
         group.notify(queue: .main) {
-            let order = ["ATEM", "Canon", "NDI", "Blackmagic", "Web"]
+            let order = ["ATEM", "Canon", "VISCA", "NDI", "Blackmagic", "Web"]
             let list = found.sorted { a, b in
                 let ia = order.firstIndex { a.kind.hasPrefix($0) } ?? 9, ib = order.firstIndex { b.kind.hasPrefix($0) } ?? 9
                 return ia != ib ? ia < ib : a.host.compare(b.host, options: .numeric) == .orderedAscending
@@ -77,6 +88,30 @@ enum DeviceFinder {
     }
 
     private static func hosts(in net: String) -> [String] { (1...254).map { "\(net).\($0)" } }
+
+    /// Whether the host takes a TCP connection on 5678, VISCA over TCP. The connection is
+    /// closed straight away; nothing is sent. Calls back once, on `queue`.
+    private static func probeVISCA(_ host: String, wait: Double, queue: DispatchQueue, _ done: @escaping (Bool) -> Void) {
+        let tcp = NWProtocolTCP.Options()
+        tcp.connectionTimeout = max(1, Int(wait))
+        let c = NWConnection(host: NWEndpoint.Host(host), port: 5678, using: NWParameters(tls: nil, tcp: tcp))
+        var finished = false
+        func finish(_ open: Bool) {
+            guard !finished else { return }
+            finished = true
+            c.cancel()
+            done(open)
+        }
+        c.stateUpdateHandler = { st in
+            switch st {
+            case .ready: finish(true)
+            case .failed, .waiting: finish(false)
+            default: break
+            }
+        }
+        c.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + wait) { finish(false) }
+    }
 
     private static func canonName(_ text: String) -> String? {
         for key in ["c.1.name.utf8=", "s.hardware=", "s.product="] {
@@ -149,7 +184,7 @@ private final class Bonjour: NSObject, NetServiceBrowserDelegate, NetServiceDele
         guard let ip = sender.addresses?.compactMap(Self.ipv4).first else { return }
         let kind: String
         switch sender.type {
-        case "_ndi._tcp.": kind = "NDI source (use the name for ndi fields; a PTZ camera here usually takes proto sonyUDP or rawTCP)"
+        case "_ndi._tcp.": kind = "NDI source (use the name for ndi fields; a PTZ camera here usually takes proto rawTCP for PTZOptics, sonyUDP for Sony and BirdDog)"
         case "_blackmagic._tcp.": kind = "Blackmagic device"
         default: kind = "Web page (a camera, converter or other device with a control page)"
         }

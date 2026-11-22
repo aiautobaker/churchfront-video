@@ -2,21 +2,24 @@ import Foundation
 import Network
 import Combine
 
-// PTZ cameras. Three ways in:
+// PTZ cameras. Four ways in:
 // - Canon (HTTP): Canon's own control protocol on port 80 (CR-N series and
 //   other Canon PTZs). Works out of the box and reports the camera's preset names.
-// - VISCA over IP (UDP 52381): Sony, BirdDog, newer PTZOptics, Panasonic in VISCA mode,
-//   Canon when its VISCA setting is on.
-// - VISCA over TCP (5678): PTZOptics and most budget cameras.
+// - VISCA over IP (UDP 52381): Sony's framing, with an 8-byte header on every message.
+//   Sony, BirdDog, Panasonic in VISCA mode, Canon when its VISCA setting is on.
+// - VISCA over TCP (5678): PTZOptics (and the cameras built on the same firmware, such
+//   as HuddleCam) and most budget cameras. The default for PTZOptics.
+// - VISCA over UDP (1259): PTZOptics' plain VISCA over UDP, no header.
 
 public enum VISCAProtocol: String, Codable, CaseIterable, Identifiable {
-    case canonXC, sonyUDP, rawTCP
+    case canonXC, sonyUDP, rawTCP, rawUDP
     public var id: String { rawValue }
     public var label: String {
         switch self {
         case .canonXC: return "Canon (HTTP)"
         case .sonyUDP: return "VISCA over IP (UDP)"
-        case .rawTCP: return "VISCA over TCP"
+        case .rawTCP: return "PTZOptics (VISCA TCP)"
+        case .rawUDP: return "PTZOptics (VISCA UDP)"
         }
     }
     public var defaultPort: UInt16 {
@@ -24,10 +27,13 @@ public enum VISCAProtocol: String, Codable, CaseIterable, Identifiable {
         case .canonXC: return 80
         case .sonyUDP: return 52381
         case .rawTCP: return 5678
+        case .rawUDP: return 1259
         }
     }
     /// Canon's HTTP protocol can't save presets without an admin login.
     public var canStorePresets: Bool { self != .canonXC }
+    /// Sent as UDP datagrams, which never say when the camera has gone away.
+    var isUDP: Bool { self == .sonyUDP || self == .rawUDP }
 }
 
 public struct PTZCamera: Codable, Identifiable, Hashable {
@@ -294,7 +300,7 @@ final class VISCALink: PTZLink {
     private var posAsk = 0
     /// Inquiries sent and not yet answered, oldest first. A reply doesn't say what it answers;
     /// see `received` for how it's matched.
-    private enum Inq { case panTilt, zoom, aeMode, shutter, iris, gain, wbMode, colorTemp
+    private enum Inq { case power, panTilt, zoom, aeMode, shutter, iris, gain, wbMode, colorTemp
         var length: Int { switch self { case .panTilt: return 11; case .zoom, .shutter, .iris, .gain: return 7; default: return 4 } }
     }
     private var pending: [(kind: Inq, at: Date)] = []
@@ -303,17 +309,39 @@ final class VISCALink: PTZLink {
     private var reading = CameraExposure()
     private var aeMode = -1
     private var lastExposure: CameraExposure?
+    /// UDP never says a camera has gone, so it is asked for its power every few seconds and
+    /// counted gone when nothing has come back for a while.
+    private var lastHeard = Date.distantPast
+    private var heartbeat: DispatchSourceTimer?
 
     init(_ camera: PTZCamera, queue: DispatchQueue) {
         self.camera = camera
         self.queue = queue
     }
 
+    private func startHeartbeat() {
+        heartbeat?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 4, repeating: 4)
+        t.setEventHandler { [weak self] in
+            guard let self, self.conn != nil else { return }
+            if Date().timeIntervalSince(self.lastHeard) > 10 { self.online = false }
+            // Only when nothing else is waiting, so its answer can't be taken for another's.
+            // (An inquiry unanswered for 1.5 s was lost, as in ask.)
+            if let first = self.pending.first, Date().timeIntervalSince(first.at) > 1.5 { self.pending.removeAll() }
+            if self.pending.isEmpty { self.askPower() }
+        }
+        t.resume()
+        heartbeat = t
+    }
+
+    private func askPower() { ask(.power, [0x81, 0x09, 0x04, 0x00, 0xFF]) }
+
     func start() {
         rx.removeAll(); pending.removeAll()
         guard !camera.host.isEmpty, let port = NWEndpoint.Port(rawValue: camera.port) else { return }
         let params: NWParameters
-        if camera.proto == .sonyUDP {
+        if camera.proto.isUDP {
             params = .udp
         } else {
             // Keepalive notices a camera that lost power or was unplugged, which never closes the stream.
@@ -344,20 +372,31 @@ final class VISCALink: PTZLink {
         conn = c
         c.start(queue: queue)
         receive(c)
-        if camera.proto == .sonyUDP {
-            seq = 0
-            // Reset the camera's sequence number, then ask for power so we know it answers.
-            c.send(content: Data([0x02, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0x01]), completion: .contentProcessed { _ in })
-            send([0x81, 0x09, 0x04, 0x00, 0xFF], inquiry: true)
+        if camera.proto.isUDP {
+            if camera.proto == .sonyUDP {
+                seq = 0
+                // Reset the camera's sequence number.
+                c.send(content: Data([0x02, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0x01]), completion: .contentProcessed { _ in })
+            }
+            // Ask for power so we know it answers.
+            askPower()
+            startHeartbeat()
         }
     }
 
-    func stop() { conn?.cancel(); conn = nil; online = false }
+    func stop() { heartbeat?.cancel(); heartbeat = nil; conn?.cancel(); conn = nil; online = false }
 
     private func receive(_ c: NWConnection) {
         let handler: (Data?, NWConnection.ContentContext?, Bool, NWError?) -> Void = { [weak self] data, _, done, err in
             guard let self, c === self.conn else { return }
-            if let data, !data.isEmpty { self.online = true; self.received(data) }
+            if let data, !data.isEmpty {
+                let was = self.online
+                self.online = true
+                self.lastHeard = Date()
+                self.received(data)
+                // A UDP camera has no "connected" moment: read its exposure when it first answers.
+                if !was, self.camera.proto.isUDP { self.readExposure() }
+            }
             // A TCP camera that reboots closes the stream (or errors) without the connection
             // ever leaving .ready, so reconnect here or every later command goes nowhere.
             if self.camera.proto == .rawTCP, err != nil || (done && (data?.isEmpty ?? true)) {
@@ -366,7 +405,7 @@ final class VISCALink: PTZLink {
             }
             if err == nil { self.receive(c) }
         }
-        if camera.proto == .sonyUDP { c.receiveMessage(completion: handler) }
+        if camera.proto.isUDP { c.receiveMessage(completion: handler) }
         else { c.receive(minimumIncompleteLength: 1, maximumLength: 4096, completion: handler) }
     }
 
@@ -388,6 +427,10 @@ final class VISCALink: PTZLink {
                 guard let self, let conn, err != nil else { return }
                 self.queue.async { self.reconnect(conn) }
             })
+            return
+        }
+        if camera.proto == .rawUDP {
+            conn.send(content: Data(visca), completion: .contentProcessed { _ in })
             return
         }
         seq &+= 1
@@ -483,6 +526,7 @@ final class VISCALink: PTZLink {
             }
             let low = m.count == 7 ? (Int(m[4] & 0x0F) << 4) | Int(m[5] & 0x0F) : Int(m[2])
             switch kind {
+            case .power: break   // only asked to know the camera answers
             case .panTilt, .zoom:
                 if kind == .panTilt { posPanTilt = (word(2), word(6)) } else { posZoom = word(2) }
                 if let pt = posPanTilt, let z = posZoom, !posWaiters.isEmpty {

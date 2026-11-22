@@ -6,8 +6,8 @@ Churchfront Lights, Churchfront Tracks). Native macOS 14+, SwiftUI.
 
 - `Sources/CueATEM`: the shared engine. `ATEM.swift` speaks the ATEM network
   protocol (UDP 9910) with two-way state; `PTZ.swift` drives Canon cameras over
-  Canon's HTTP control and VISCA cameras (VISCA over IP UDP 52381, or VISCA over
-  TCP 5678); `CameraLogin.swift` keeps the cameras' admin login in the Keychain.
+  Canon's HTTP control and VISCA cameras (VISCA over IP UDP 52381, or PTZOptics'
+  VISCA over TCP 5678 / UDP 1259); `CameraLogin.swift` keeps the cameras' admin login in the Keychain.
   Meant to be used by Churchfront Screens (slide actions) and Churchfront Cues too.
 - `Sources/NDIBridge`: copied from Churchfront Screens; loads the NDI runtime at run time.
 - `Sources/CueVideo`: the app.
