@@ -30,10 +30,54 @@ final class Booth: ObservableObject {
     /// Opens a page of the Engineer view.
     func show(_ s: EngineerSection) { section = s; view = .engineer }
 
-    /// The camera on Next, which the camera controls and the Camera menu act on.
+    /// The camera on Next.
     var cameraOnNext: PTZCamera? {
         let next = atem.state.preview[me]
         return ptz.cameras.first { $0.atemInput == next && !$0.host.isEmpty }
+    }
+
+    /// Whether picking a camera to control also puts it on Next (Setup > Cameras). On by
+    /// default. Off, the operator can bounce between cameras to frame them while Next stays put.
+    var cameraPicksNext: Bool { store.config.cameraPicksNext }
+
+    /// The camera the joystick, zoom, arrow keys, exposure and the Camera menu act on: the
+    /// camera on Next, or with cameraPicksNext off, the one the operator picked.
+    var controlledCamera: PTZCamera? {
+        if cameraPicksNext { return cameraOnNext }
+        guard let c = ptz.current, !c.host.isEmpty else { return nil }
+        return c
+    }
+
+    /// Cameras the operator can pick to control, in Setup order.
+    var pickableCameras: [PTZCamera] {
+        ptz.cameras.filter { !$0.host.isEmpty && (!cameraPicksNext || $0.atemInput != nil) }
+    }
+
+    /// Picks a camera to control. With cameraPicksNext on, that puts it on Next (and the
+    /// controls follow Next); off, it only changes which camera the controls drive.
+    func pickCamera(_ c: PTZCamera) {
+        if cameraPicksNext {
+            if let i = c.atemInput { atem.setPreview(i, me: me) }
+        } else {
+            ptz.selected = c.id
+        }
+    }
+
+    /// Picks the camera before (-1) or after (+1) the one being controlled, wrapping around.
+    func stepCamera(_ by: Int) {
+        let cams = pickableCameras
+        guard !cams.isEmpty else { return }
+        let at = controlledCamera.flatMap { c in cams.firstIndex { $0.id == c.id } }
+        let i = at.map { (($0 + by) % cams.count + cams.count) % cams.count } ?? (by > 0 ? 0 : cams.count - 1)
+        pickCamera(cams[i])
+    }
+
+    /// Makes sure the controls have a camera when cameraPicksNext is off: the camera on Next
+    /// if there is one, otherwise the first camera. With it on, the controls follow Next.
+    func settleControlledCamera() {
+        if cameraPicksNext { ptz.follow(atemInput: atem.state.preview[me]); return }
+        guard controlledCamera == nil, let c = cameraOnNext ?? pickableCameras.first else { return }
+        ptz.selected = c.id
     }
     private var heldArrows: Set<UInt16> = []
     /// The title of the volunteer's window (the WindowGroup in CueVideoApp).
@@ -50,7 +94,8 @@ final class Booth: ObservableObject {
     var connectedOnce: Bool { !atem.state.inputs.isEmpty }
 
     /// Keyboard: 1 to 9 and 0 put that tile of the volunteer's source row on Next, shift
-    /// puts it on Live, space cuts, return fades, arrows move the camera on Next.
+    /// puts it on Live, space cuts, return fades, arrows move the camera being controlled,
+    /// [ and ] pick the previous or next camera to control.
     ///
     /// These only work in the Operator view, and not while it shows a dialog or a popover:
     /// Space or Return in the Engineer view, or on a "Delete this shot?" question, must never
@@ -64,9 +109,8 @@ final class Booth: ObservableObject {
         if e.modifierFlags.contains(.command) { return false }
         let arrows: [UInt16: (Double, Double)] = [123: (-0.6, 0), 124: (0.6, 0), 125: (0, -0.6), 126: (0, 0.6)]
         if let a = arrows[e.keyCode] {
-            // Only the camera on Next moves, as with the joystick.
-            let next = atem.state.preview[me]
-            guard ptz.cameras.contains(where: { $0.atemInput == next && $0.id == ptz.selected }) else {
+            // Only the camera the joystick drives moves: the one on Next, or the one picked.
+            guard let c = controlledCamera, c.id == ptz.selected else {
                 heldArrows.removeAll(); ptz.stopDrive(); return true
             }
             if down { heldArrows.insert(e.keyCode) } else { heldArrows.remove(e.keyCode) }
@@ -80,6 +124,8 @@ final class Booth: ObservableObject {
         switch e.keyCode {
         case 49: atem.cut(me: me); return true
         case 36, 76: atem.auto(me: me); return true
+        case 33: heldArrows.removeAll(); stepCamera(-1); return true  // [
+        case 30: heldArrows.removeAll(); stepCamera(1); return true   // ]
         default: break
         }
         let digits: [UInt16: Int] = [18: 0, 19: 1, 20: 2, 21: 3, 23: 4, 22: 5, 26: 6, 28: 7, 25: 8, 29: 9]
@@ -211,20 +257,23 @@ struct BoothCommands: Commands {
         }
         CommandMenu("Camera") {
             Group {
-            Button("Track the Camera on Next") {
-                guard let c = booth.cameraOnNext else { return }
+            Button(booth.cameraPicksNext ? "Track the Camera on Next" : "Track the Camera Being Controlled") {
+                guard let c = booth.controlledCamera else { return }
                 if AutoTracker.shared.isTracking(c.id) { AutoTracker.shared.stop(c.id) } else { AutoTracker.shared.start(c) }
             }
             .keyboardShortcut("t")
             Button("Stop All Tracking") { AutoTracker.shared.stopAll() }.keyboardShortcut(".")
             Menu("Follow by Name") {
                 ForEach(cast.names, id: \.self) { n in
-                    Button(n) { if let c = booth.cameraOnNext { AutoTracker.shared.start(c, person: n) } }
+                    Button(n) { if let c = booth.controlledCamera { AutoTracker.shared.start(c, person: n) } }
                 }
             }
             .disabled(cast.names.isEmpty)
             Divider()
-            Button("Focus the Camera on Next") { if let c = booth.cameraOnNext { booth.ptz.focusOnce(camera: c.id) } }
+            Button("Control the Previous Camera ([)") { booth.stepCamera(-1) }
+            Button("Control the Next Camera (])") { booth.stepCamera(1) }
+            Divider()
+            Button(booth.cameraPicksNext ? "Focus the Camera on Next" : "Focus the Camera Being Controlled") { if let c = booth.controlledCamera { booth.ptz.focusOnce(camera: c.id) } }
                 .keyboardShortcut("f", modifiers: [.command, .shift])
             }
             .disabled(booth.view != .operate)
