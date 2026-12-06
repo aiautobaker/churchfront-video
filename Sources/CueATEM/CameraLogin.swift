@@ -2,8 +2,9 @@ import Foundation
 import Security
 
 /// The cameras' admin login, kept in this Mac's Keychain (never in the config file).
-/// Only needed for changing presets stored on the cameras themselves; everyday control
-/// and CueVideo's own shots work without it. One login is used for every Canon camera.
+/// Only needed for changing presets stored on a Canon, and for the picture of a PTZOptics
+/// whose snapshot asks for a login; everyday control and CueVideo's own shots work without
+/// it. One login is used for every camera.
 public enum CameraLogin {
     private static let service = "CueVideo camera admin login"
     private static let account = "canon"
@@ -59,11 +60,11 @@ public enum CameraLogin {
 }
 
 /// Answers the camera's login challenge (Basic or Digest) once with the saved login.
-final class LoginDelegate: NSObject, URLSessionTaskDelegate {
+public final class LoginDelegate: NSObject, URLSessionTaskDelegate {
     let credential: URLCredential
-    init(_ c: CameraLogin.Credential) { credential = URLCredential(user: c.user, password: c.password, persistence: .forSession) }
+    public init(_ c: CameraLogin.Credential) { credential = URLCredential(user: c.user, password: c.password, persistence: .forSession) }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+    public func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         let m = challenge.protectionSpace.authenticationMethod
         if (m == NSURLAuthenticationMethodHTTPBasic || m == NSURLAuthenticationMethodHTTPDigest) && challenge.previousFailureCount == 0 {

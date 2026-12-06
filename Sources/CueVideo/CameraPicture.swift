@@ -2,16 +2,24 @@ import SwiftUI
 import Combine
 import CueATEM
 
-/// Where a camera's live picture comes from: a Canon's own HTTP preview, or, for any other
-/// camera, the NDI picture set for its switcher input (the camera's own NDI stream, say).
-/// Auto tracking, snapshots and the camera's tile all read whichever one this gives.
+extension PTZCamera {
+    /// The camera serves its own picture over HTTP: a Canon's motion-JPEG preview, or a
+    /// PTZOptics' snapshot.jpg.
+    var hasOwnPicture: Bool { !host.isEmpty && [.canonXC, .rawTCP, .rawUDP].contains(proto) }
+}
+
+/// Where a camera's live picture comes from: a Canon's own HTTP preview; for any other camera
+/// the NDI picture set for its switcher input (the camera's own NDI stream, say); failing
+/// that, a PTZOptics' own still pictures. Auto tracking, snapshots and the camera's tile all
+/// read whichever one this gives.
 enum CameraPicture {
     case canon(PTZCamera)
     case ndi(String)
 
     static func of(_ c: PTZCamera, _ store: ConfigStore = Booth.shared.store) -> CameraPicture? {
         if c.proto == .canonXC { return c.host.isEmpty ? nil : .canon(c) }
-        return store.ndi(c.atemInput).map { .ndi($0) }
+        if let n = store.ndi(c.atemInput) { return .ndi(n) }
+        return c.hasOwnPicture ? .canon(c) : nil
     }
 
     /// Every new frame, on the main thread.

@@ -41,7 +41,7 @@ enum ControlTools {
         // Status and setup
         tool("get_status", "Everything Churchfront Video knows right now: switcher connection, what's Live and Next on each M/E, keys, DSKs, aux, macros, recording and streaming, every source, the volunteer source row and key buttons, and each camera's connection, control, exposure, saved shots and on-camera presets."),
         tool("get_config", "The setup as saved in Churchfront Video's config file (JSON): switcher address, volunteer M/E, source row, key buttons, cameras and their saved shots."),
-        tool("update_config", "Change the setup. Give any of the top-level fields (atemHost, me, sources, keys, cameras, trackSpeed 0.5 to 4, ptzSpeed 0.25 to 2 (manual camera control speed), trackTilt, trackZoom). Sources and keys take an optional ndi: an NDI source name from list_ndi_sources. pictures ({input number: NDI source name}, a live picture for a switcher input that is not in sources, such as a stage display). Routing: mixNames (what each M/E is for, from M/E 1), screens ([{name, aux: [numbers from 1], note, volunteer, pinned (a small preview in the top bar)}]), routes (volunteer routing buttons: [{label, set: [{aux, source}]}], source as an input number; M/E 1 program is 10010, M/E 2 program 10020); each one given replaces that whole field. Read get_config first and send back the edited field.",
+        tool("update_config", "Change the setup. Give any of the top-level fields (atemHost, me, sources, keys, cameras, trackSpeed 0.5 to 4, ptzSpeed 0.25 to 2 (manual camera control speed), trackTilt, trackZoom). Sources and keys take an optional ndi: an NDI source name from list_ndi_sources. pictures ({input number: NDI source name}, a live picture for a switcher input that is not in sources, such as a stage display). Routing: mixNames (what each M/E is for, from M/E 1), screens ([{name, aux: [numbers from 1], note, volunteer, pinned (a small preview in the top bar)}]), routes (volunteer routing buttons: [{label, set: [{aux, source}]}], source as an input number; M/E 1 program is 10010, M/E 2 program 10020). Game controllers: controllers ([{id (such as DualSense Wireless Controller#0), name, camera (a camera name, or leave out to follow Next), followLive (true: with no camera, fly the camera on Live instead), camerasOnly (two-person mode: the controller only switches between and flies the PTZ cameras, never changing Next or Live), multiviewMarker (adds the controller's name to the switcher's label for the camera it flies, shown on the multiview), axes: {leftX, leftY, rightX, rightY, triggers: {action: pan|tilt|zoom|focus|none, invert, deadzone, saturation, curve, maxSpeed 0 to 1}}, buttons: {south, east, west, north, lb, rb, up, down, left, right, start, select, ls, rs: {type: none|presetRecall|shot|home|onePushFocus|autoFocus|previousCamera|nextCamera|camera|nextToNext|previousToNext|fade|cut|liveCamera (nextToNext to cut work the switcher: fade and cut take Next to Live; liveCamera flies the camera on Live, pressed again back to Next), preset (from 1), shot (a shot name), camera (a camera name)}}}]). Each one given replaces that whole field. Read get_config first and send back the edited field.",
              ["config": ["type": "object", "description": "Fields to replace, in the config file's format."]], required: ["config"]),
         tool("show_window", "Show a view of Churchfront Video's window on screen: operator (the booth screen, also called main), or a page of the Engineer view: scan (stage scan), routing, switcher (the full switcher), setup or status.", ["window": choice("Which view or page.", ["operator", "main", "scan", "routing", "switcher", "setup", "status"])], required: ["window"]),
 
@@ -92,9 +92,12 @@ enum ControlTools {
              ["camera": camera, "shot": choice("Follow shot size.", ["shoulders", "waist", "full"]), "allow_live": allowLive], required: ["shot"]),
         tool("stop_tracking", "Stop auto tracking on a camera, or on every camera with all: true.", ["camera": camera, "all": bool("Stop every camera.")]),
         tool("camera_home", "Send a camera to its home position (pan and tilt 0).", ["camera": camera, "allow_live": allowLive]),
-        tool("set_exposure", "Set a camera's gain, shutter, iris and/or white balance. Gain, shutter and iris each switch that setting to manual. Units: gain in tenths of a dB on a Canon (65 = 6.5 dB) or a plain level on a VISCA camera (get_status gives gain_unit), shutter as 1/x (60 = 1/60), iris as f-number times 100 (450 = f/4.5). On a VISCA camera, setting any of the three puts all three in manual, holding the other two where they were. auto: true hands gain, shutter and iris back to the camera (VISCA cameras only for now). White balance: auto, daylight, tungsten, or a color temperature in kelvin (4300); higher kelvin looks warmer. Values snap to the nearest the camera accepts; get_status lists them.",
+        tool("set_exposure", "Set a camera's gain, shutter, iris and/or white balance. Gain, shutter and iris each switch that setting to manual. Units: gain in tenths of a dB on a Canon (65 = 6.5 dB) or a plain level on a VISCA camera (get_status gives gain_unit), shutter as 1/x (60 = 1/60), iris as f-number times 100 (450 = f/4.5). On a VISCA camera, setting any of the three puts all three in manual, holding the other two where they were. auto: true hands gain, shutter and iris back to the camera (VISCA cameras only for now). White balance: auto, daylight, tungsten, onepush (the camera reads white from what it's pointed at), manual (with red_gain and blue_gain), or a color temperature in kelvin (4300); higher kelvin looks warmer. Color, on PTZOptics: saturation in percent (60 to 200, normal 100), hue in degrees (-14 to 14, steps of 2, normal 0), brightness and contrast as levels 0 to 14 (normal brightness 7). To make cameras match, give them the same white balance, saturation, hue, brightness and contrast. Values snap to the nearest the camera accepts; get_status lists them.",
              ["camera": camera, "gain": int("Tenths of a dB."), "shutter": int("Shutter speed denominator."), "iris": int("f-number times 100."),
-              "white_balance": any("auto, daylight, tungsten, or kelvin as a number such as 4300."),
+              "white_balance": any("auto, daylight, tungsten, onepush, manual, or kelvin as a number such as 4300."),
+              "red_gain": int("Manual white balance red, 0 to 255."), "blue_gain": int("Manual white balance blue, 0 to 255."),
+              "saturation": int("Percent, 60 to 200."), "hue": int("Degrees, -14 to 14."),
+              "brightness": int("Level 0 to 14."), "contrast": int("Level 0 to 14."),
               "auto": bool("Auto exposure: the camera sets gain, shutter and iris itself. Not with gain, shutter or iris."), "allow_live": allowLive]),
         tool("camera_snapshots", "A still picture from each camera Churchfront Video has a picture for (or the ones named): Canon cameras, and others with an NDI picture set for their switcher input (that one is NDI's small preview, about 640 wide). With color measurements, to compare and match them: average red, green and blue, the color cast (red÷green and blue÷green; balanced is about 1), brightness (0 to 255), and the share of the picture clipped to white or crushed to black. Point the cameras at the same scene to compare fairly. Fix differences with set_exposure or match_exposure.",
              ["cameras": ["type": "array", "items": ["type": ["string", "integer"]], "description": "Cameras to look at. Leave out for all."],
@@ -156,7 +159,7 @@ enum ControlTools {
         case "update_config":
             guard let patch = a["config"] as? [String: Any] else { throw fail("Give config as an object.") }
             var obj = try configObject()
-            for (k, v) in patch where ["atemHost", "me", "sources", "keys", "cameras", "trackSpeed", "ptzSpeed", "framing", "trackTuning", "trackTilt", "trackZoom", "mixNames", "pictures", "screens", "routes"].contains(k) { obj[k] = v }
+            for (k, v) in patch where ["atemHost", "me", "sources", "keys", "cameras", "trackSpeed", "ptzSpeed", "framing", "trackTuning", "trackTilt", "trackZoom", "mixNames", "pictures", "screens", "routes", "controllers"].contains(k) { obj[k] = v }
             let data = try JSONSerialization.data(withJSONObject: obj)
             let c: CueConfig
             do { c = try JSONDecoder().decode(CueConfig.self, from: data) } catch { throw fail("That config doesn't fit the format: \(error)") }
@@ -361,8 +364,14 @@ enum ControlTools {
             var e = PTZExposure(gain: snap(a["gain"], x.gainList), shutter: snap(a["shutter"], x.shutterList), iris: snap(a["iris"], x.irisList))
             if let w = a["white_balance"] {
                 if let k = snap(w, x.kelvinList) ?? intValue(w) { e.wb = "kelvin"; e.kelvin = k }
-                else if let m = (w as? String)?.lowercased(), ["auto", "daylight", "tungsten"].contains(m) { e.wb = m }
-                else { throw fail("white_balance is auto, daylight, tungsten, or a kelvin number such as 4300.") }
+                else if let m = (w as? String)?.lowercased().replacingOccurrences(of: " ", with: ""), ["auto", "daylight", "tungsten", "onepush", "manual"].contains(m) { e.wb = m }
+                else { throw fail("white_balance is auto, daylight, tungsten, onepush, manual, or a kelvin number such as 4300.") }
+            }
+            e.redGain = intValue(a["red_gain"]); e.blueGain = intValue(a["blue_gain"])
+            e.saturation = intValue(a["saturation"]); e.hue = intValue(a["hue"])
+            e.brightness = intValue(a["brightness"]); e.contrast = intValue(a["contrast"])
+            if e.hasColor || e.redGain != nil || e.blueGain != nil, !x.hasColor {
+                throw fail("\(c.name) doesn't report color settings to Churchfront Video (PTZOptics cameras do).")
             }
             let auto = a["auto"] as? Bool == true
             if auto {
@@ -370,8 +379,8 @@ enum ControlTools {
                 guard x.hasAutoMode else { throw fail("\(c.name) has no single auto exposure mode Churchfront Video can set. That works on VISCA cameras.") }
                 ptz.autoExposure(camera: c.id)
             }
-            guard auto || e.hasExposure || e.hasWhiteBalance else { throw fail("Give gain, shutter, iris, white_balance and/or auto.") }
-            if e.hasExposure || e.hasWhiteBalance { ptz.setExposure(e, camera: c.id) }
+            guard auto || e.hasExposure || e.hasWhiteBalance || e.hasColor else { throw fail("Give gain, shutter, iris, white_balance, a color setting and/or auto.") }
+            if e.hasExposure || e.hasWhiteBalance || e.hasColor { ptz.setExposure(e, camera: c.id) }
             done(ok("Exposure set on \(c.name)", ["sent": expo(e, level: x.gainIsLevel).merging(auto ? ["exposure": "auto"] : [:]) { a, _ in a }]))
         case "camera_snapshots":
             let cams: [PTZCamera] = try (a["cameras"] as? [Any]).map { list in try list.map { try cam(["camera": $0], changing: false) } }
@@ -597,6 +606,12 @@ enum ControlTools {
         if let s = e.shutter { d["shutter"] = s; d["shutter_text"] = CameraExposure.shutterText(s) }
         if let i = e.iris { d["iris"] = i; d["iris_text"] = CameraExposure.irisText(i) }
         if e.hasWhiteBalance { d["white_balance"] = CameraExposure.wbText(e.wb, e.kelvin) }
+        if let v = e.redGain { d["red_gain"] = v }
+        if let v = e.blueGain { d["blue_gain"] = v }
+        if let v = e.saturation { d["saturation"] = v }
+        if let v = e.hue { d["hue"] = v }
+        if let v = e.brightness { d["brightness"] = v }
+        if let v = e.contrast { d["contrast"] = v }
         return d
     }
 
@@ -737,6 +752,10 @@ enum ControlTools {
             }),
             "cameras": cams,
             "stage_scan_names": StageCast.shared.names,
+            "game_controllers": PadHub.shared.pads.map { p -> [String: Any] in
+                ["id": p.id, "drives": PadHub.shared.camera(for: p.id)?.name ?? NSNull(),
+                 "follows": PadHub.shared.follows(p.id), "last_input": p.lastInput]
+            },
             "config_file": store.url.path,
         ]
     }

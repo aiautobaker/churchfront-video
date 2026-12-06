@@ -422,6 +422,18 @@ public final class ATEMClient: ObservableObject {
 
     public func setProgram(_ source: Int, me: Int = 0) { send("CPgI", [b(me), 0] + hl(source)) }
     public func setPreview(_ source: Int, me: Int = 0) { send("CPvI", [b(me), 0] + hl(source)) }
+    /// Renames an input: its long name (shown on the multiview, up to 20 characters) and, if
+    /// given, its short name (up to 4). Plain ASCII only; anything else is dropped. The switcher
+    /// keeps it until it's renamed again, or restarts without its settings saved.
+    public func setInputName(_ source: Int, long: String, short: String? = nil) {
+        func field(_ text: String, _ n: Int) -> [UInt8] {
+            let ascii = Array(text.unicodeScalars.filter { $0.isASCII && $0.value >= 32 }.map { UInt8($0.value) }.prefix(n))
+            return ascii + Array(repeating: 0, count: n - ascii.count)
+        }
+        // Which fields to change: 1 long name, 2 short name.
+        let mask: UInt8 = short == nil ? 1 : 3
+        send("CInL", [mask, 0] + hl(source) + field(long, 20) + field(short ?? "", 4) + [0, 0, 0, 0])
+    }
     public func cut(me: Int = 0) { send("DCut", [b(me), 0, 0, 0]) }
     public func auto(me: Int = 0) { send("DAut", [b(me), 0, 0, 0]) }
     /// 0 to 1 from the start of the transition.

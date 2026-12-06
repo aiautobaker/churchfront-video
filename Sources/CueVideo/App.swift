@@ -128,6 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         booth.store.attach(booth)
         AutoTracker.shared.attach()
+        if !booth.store.readOnly { PadHub.shared.start() }
         // Claude's way in (through the CueVideo MCP server). Not during self-tests, which
         // may run beside the real app.
         if !booth.store.readOnly { ControlServer.shared.start() }
@@ -148,6 +149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// camera keeps turning at the last speed it was given until it's told to stop.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         AutoTracker.shared.stopAll()
+        PadHub.shared.stopAll()
         Booth.shared.ptz.stopAllManual()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { sender.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
@@ -170,6 +172,12 @@ struct CueVideoApp: App {
         .defaultSize(width: 1440, height: 900)
         .windowStyle(.hiddenTitleBar)
         .commands { BoothCommands() }
+
+        // The switcher's multiview from an HDMI capture device, full screen if wanted.
+        Window("Multiview", id: "multiview") {
+            MultiviewWindow().booth()
+        }
+        .defaultSize(width: 1280, height: 720)
     }
 }
 
@@ -179,6 +187,7 @@ struct BoothCommands: Commands {
     @ObservedObject private var booth = Booth.shared
     @ObservedObject private var store = Booth.shared.store
     @ObservedObject private var cast = StageCast.shared
+    @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
         CommandGroup(replacing: .appSettings) {
@@ -191,6 +200,7 @@ struct BoothCommands: Commands {
             Button("Full Switcher") { booth.show(.switcher) }.keyboardShortcut("k", modifiers: [.command, .shift])
             Button("Setup") { booth.show(.setup) }
             Button("Status") { booth.show(.status) }
+            Button("Multiview") { openWindow(id: "multiview") }.keyboardShortcut("m", modifiers: [.command, .shift])
             Divider()
         }
         // Switching and camera commands act only from the Operator view, where the person

@@ -2,15 +2,21 @@ import SwiftUI
 import ImageIO
 import CueATEM
 
-/// Live picture from a Canon PTZ camera: the same motion-JPEG preview its web page shows
-/// (/-wvhttp-01-/video.cgi, 1280x720 at about 15 fps on the CR-N series). Needs no login,
-/// claims no control session and changes nothing on the camera, so it is safe while live.
+/// Live picture from a camera's own web server. A Canon: the same motion-JPEG preview its web
+/// page shows (/-wvhttp-01-/video.cgi, 1280x720 at about 15 fps on the CR-N series). A
+/// PTZOptics: its small second stream over RTSP (640x360 at 30 fps, see RTSPClient), or its
+/// full one scaled down; failing that, its still picture (/snapshot.jpg), fetched again as
+/// soon as each one arrives, a few a second. (Their NDI|HX often can't be received on a Mac.)
+/// None of it needs a login, claims a control session or changes anything on the camera, so
+/// it is safe while live.
 final class CanonFeed: NSObject, ObservableObject, URLSessionDataDelegate {
     @Published private(set) var image: CGImage?
     @Published private(set) var live = false
 
     let host: String
     let port: UInt16
+    /// Fetch still pictures one after another instead of reading a motion-JPEG stream.
+    let snapshots: Bool
     // Everything below is only touched on `work`.
     private let work = DispatchQueue(label: "cuevideo.canonfeed")
     private var session: URLSession?
@@ -19,14 +25,24 @@ final class CanonFeed: NSObject, ObservableObject, URLSessionDataDelegate {
     private var decoding = false
     private var lastFrame = Date.distantPast
     private var watchdog: DispatchSourceTimer?
+    /// Whether the saved camera login has been tried on a snapshot that asked for one.
+    private var triedLogin = false
+    /// PTZOptics: the RTSP stream, whether it has shown a frame, and whether it failed
+    /// before it ever did, so this camera gets still pictures instead.
+    private var rtsp: RTSPClient?
+    private var rtspWorked = false
+    private var useSnapshots = false
+    private var showing = false
 
-    init(host: String, port: UInt16) {
+    init(host: String, port: UInt16, snapshots: Bool = false) {
         self.host = host
         self.port = port
+        self.snapshots = snapshots
     }
 
     private var url: URL? {
-        URL(string: "http://\(host)\(port == 80 ? "" : ":\(port)")/-wvhttp-01-/video.cgi")
+        snapshots ? URL(string: "http://\(host)/snapshot.jpg")
+                  : URL(string: "http://\(host)\(port == 80 ? "" : ":\(port)")/-wvhttp-01-/video.cgi")
     }
 
     func start() {
@@ -40,6 +56,11 @@ final class CanonFeed: NSObject, ObservableObject, URLSessionDataDelegate {
             t.setEventHandler { [weak self] in
                 guard let self, self.running, Date().timeIntervalSince(self.lastFrame) > 5 else { return }
                 self.setLive(false)
+                if !self.snapshots { self.connect(); return }
+                guard !self.useSnapshots else { return }  // still pictures keep asking on their own
+                // An RTSP stream that stalled: open it again, or, if it never showed a
+                // picture, go to still pictures.
+                if !self.rtspWorked { self.useSnapshots = true }
                 self.connect()
             }
             t.resume()
@@ -52,25 +73,106 @@ final class CanonFeed: NSObject, ObservableObject, URLSessionDataDelegate {
             self.running = false
             self.watchdog?.cancel(); self.watchdog = nil
             self.session?.invalidateAndCancel(); self.session = nil
+            self.rtsp?.stop(); self.rtsp = nil
+            self.rtspWorked = false; self.useSnapshots = false  // the stream gets another go next time
             self.buffer.removeAll()
+            self.triedLogin = false  // a login saved since gets its turn next time
             self.setLive(false)
         }
     }
 
     private func connect() {
         session?.invalidateAndCancel()
+        rtsp?.stop(); rtsp = nil
         buffer.removeAll()
         lastFrame = Date()  // give the new stream time to start before the watchdog steps in
+        if snapshots, !useSnapshots { openRTSP(); return }
         guard let url else { return }
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 5
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        if snapshots {
+            let s = URLSession(configuration: cfg)
+            session = s
+            snap(url, s)
+            return
+        }
         let q = OperationQueue()
         q.underlyingQueue = work
         q.maxConcurrentOperationCount = 1
         let s = URLSession(configuration: cfg, delegate: self, delegateQueue: q)
         session = s
         s.dataTask(with: url).resume()
+    }
+
+    /// The small stream (/2) where it's H.264, else the main one (/1), scaled down.
+    private func openRTSP() {
+        let r = RTSPClient(host: host, paths: ["/2", "/1"], queue: work)
+        r.maxWidth = 960
+        r.onImage = { [weak self, weak r] img in
+            guard let self, self.running, let r, r === self.rtsp else { return }
+            self.lastFrame = Date()
+            self.rtspWorked = true
+            self.show(img)
+        }
+        r.onFail = { [weak self, weak r] _ in
+            guard let self, self.running, let r, r === self.rtsp else { return }
+            self.rtsp = nil
+            self.setLive(false)
+            // Worked before: the camera rebooted or the network blipped, so try again.
+            // Never worked: this camera gets still pictures.
+            if !self.rtspWorked { self.useSnapshots = true; self.connect(); return }
+            self.work.asyncAfter(deadline: .now() + 2) { [weak self] in
+                guard let self, self.running, self.rtsp == nil, !self.useSnapshots else { return }
+                self.connect()
+            }
+        }
+        rtsp = r
+        r.start()
+    }
+
+    /// A decoded frame to the screen, dropping it if the last one isn't drawn yet.
+    private func show(_ img: CGImage) {
+        guard !showing else { return }
+        showing = true
+        DispatchQueue.main.async {
+            self.image = img
+            if !self.live { self.live = true }
+            self.work.async { self.showing = false }
+        }
+    }
+
+    /// One still picture, then the next as soon as it's in (at most five a second), until
+    /// stopped. A failed fetch waits a second before trying again.
+    private func snap(_ url: URL, _ s: URLSession) {
+        guard running, s === session else { return }
+        let asked = Date()
+        s.dataTask(with: url) { [weak self] data, resp, _ in
+            guard let self else { return }
+            self.work.async {
+                guard self.running, s === self.session else { return }
+                let code = (resp as? HTTPURLResponse)?.statusCode
+                // Newer PTZOptics firmware wants a login for snapshots: use the saved camera
+                // login (Setup) once. Read from the Keychain only for a camera that asks.
+                if code == 401, !self.triedLogin {
+                    self.triedLogin = true
+                    if let login = CameraLogin.load() {
+                        let cfg = URLSessionConfiguration.ephemeral
+                        cfg.timeoutIntervalForRequest = 5
+                        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+                        let authed = URLSession(configuration: cfg, delegate: LoginDelegate(login), delegateQueue: nil)
+                        self.session?.invalidateAndCancel()
+                        self.session = authed
+                        self.snap(url, authed)
+                        return
+                    }
+                }
+                let ok = code == 200
+                if ok, let data, data.starts(with: [0xFF, 0xD8]) { self.frame(data) }
+                let wait = ok ? max(0, 0.2 - Date().timeIntervalSince(asked)) : 1
+                self.work.asyncAfter(deadline: .now() + wait) { [weak self] in self?.snap(url, s) }
+            }
+        }.resume()
     }
 
     private func setLive(_ v: Bool) {
@@ -170,7 +272,7 @@ final class CanonFeedHub {
     func feed(for c: PTZCamera) -> CanonFeed {
         let k = key(c)
         if let f = feeds[k] { return f }
-        let f = CanonFeed(host: c.host, port: c.port)
+        let f = CanonFeed(host: c.host, port: c.port, snapshots: c.proto != .canonXC)
         feeds[k] = f
         return f
     }

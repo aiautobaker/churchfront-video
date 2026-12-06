@@ -5,7 +5,7 @@ import CueATEM
 func sourceHasPicture(_ input: Int?, _ state: ATEMState, _ ptz: PTZController, _ store: ConfigStore) -> Bool {
     guard var id = input else { return false }
     if (10000..<11000).contains(id), id % 10 == 0 { id = state.program[(id - 10000) / 10 - 1] ?? id }
-    return ptz.cameras.contains { $0.atemInput == id && $0.proto == .canonXC && !$0.host.isEmpty } || store.ndi(id) != nil
+    return ptz.cameras.contains { $0.atemInput == id && $0.hasOwnPicture } || store.ndi(id) != nil
 }
 
 /// A source's live picture, for anywhere one is shown small: the camera's own preview, the
@@ -27,7 +27,7 @@ struct SourcePicture: View {
         let id = resolved
         ZStack {
             Color.black
-            if let id, let cam = ptz.cameras.first(where: { $0.atemInput == id && $0.proto == .canonXC && !$0.host.isEmpty }) {
+            if let id, let cam = ptz.cameras.first(where: { $0.atemInput == id && $0.hasOwnPicture }) {
                 CameraVideo(camera: cam).id(cam.id)
             } else if let n = store.ndi(id) {
                 NDIVideo(source: n).id(n)

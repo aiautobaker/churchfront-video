@@ -177,6 +177,9 @@ struct BusMonitor: View {
                     .padding(T.s3)
             }
         }
+        .overlay(alignment: .bottomTrailing) {
+            PadBadge(camera: ptz.cameras.first { $0.atemInput == input && input != nil }?.id).padding(T.s3)
+        }
         .aspectRatio(16 / 9, contentMode: .fit)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onChange(of: incoming) { old, new in
@@ -241,6 +244,7 @@ struct SourceTile: View {
                     if let camera, AutoTracker.shared.isTracking(camera.id) {
                         Image(systemName: "figure.walk").font(.system(size: 11, weight: .bold)).foregroundStyle(T.accent)
                     }
+                    PadBadge(camera: ptz.cameras.first { $0.atemInput == source.input }?.id, named: false)
                 }
                 .foregroundStyle(.white)
                 .padding(.horizontal, 8).frame(height: 26)
@@ -355,6 +359,7 @@ struct NextCameraHeader: View {
                 Text("ON NEXT").font(.sans(10, .bold)).tracking(1).foregroundStyle(T.onAction)
                     .padding(.horizontal, 6).frame(height: 18)
                     .background(RoundedRectangle(cornerRadius: T.rSM).fill(T.preview))
+                PadBadge(camera: cam?.id)
             } else {
                 Text(store.label(next, atem.state)).font(.sans(13)).foregroundStyle(T.inkSubtle)
             }
@@ -522,6 +527,7 @@ struct ExposureControls: View {
             row("Iris", CameraExposure.irisText(e.value.iris), auto: e.irisAuto, list: e.irisList, value: e.value.iris,
                 brighterIsUp: false) { ptz.setExposure(PTZExposure(iris: $0), camera: camera.id) }
             whiteBalance(e)
+            if e.hasColor { colorSection(e) }
             if e.hasAutoMode {
                 // One mode for all three on this camera: touching any of them takes it to
                 // manual, and this hands them back.
@@ -584,6 +590,9 @@ struct ExposureControls: View {
                 Button("Auto") { ptz.setExposure(PTZExposure(wb: "auto"), camera: camera.id) }
                 Button("Daylight") { ptz.setExposure(PTZExposure(wb: "daylight"), camera: camera.id) }
                 Button("Tungsten") { ptz.setExposure(PTZExposure(wb: "tungsten"), camera: camera.id) }
+                if e.hasColor {
+                    Button("One push (point at something white first)") { ptz.setExposure(PTZExposure(wb: "onepush"), camera: camera.id) }
+                }
                 Divider()
                 ForEach([3200, 4300, 5600], id: \.self) { v in
                     Button("\(v) K") { ptz.setExposure(PTZExposure(wb: "kelvin", kelvin: v), camera: camera.id) }
@@ -607,6 +616,63 @@ struct ExposureControls: View {
             stepButton("flame", "Warmer (more orange)") { step(true) }
         }
         .disabled(list.isEmpty && e.value.wb == nil)
+    }
+
+    @State private var showColor = false
+
+    /// Saturation, hue, brightness and contrast (PTZOptics), folded away until wanted, and a
+    /// button that gives every other camera this one's color and white balance.
+    func colorSection(_ e: CameraExposure) -> some View {
+        let v = e.value
+        func set(_ f: (inout PTZExposure) -> Void) { var x = PTZExposure(); f(&x); ptz.setExposure(x, camera: camera.id) }
+        let others = ptz.cameras.filter { $0.id != camera.id && (ptz.exposure[$0.id]?.hasColor ?? false) }
+        return VStack(spacing: 6) {
+            Button { withAnimation(.easeOut(duration: 0.15)) { showColor.toggle() } } label: {
+                HStack {
+                    Text("Color").font(.sans(11, .semibold)).foregroundStyle(T.inkSubtle)
+                    Spacer()
+                    Image(systemName: showColor ? "chevron.up" : "chevron.down").font(.system(size: 9, weight: .bold)).foregroundStyle(T.inkSubtle)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Saturation, hue, brightness and contrast for this camera")
+            if showColor {
+                level("Satur.", v.saturation.map { "\($0)%" } ?? "?", "How strong the colors are. 100% is the camera's normal; lower looks washed out.",
+                      v.saturation, 60...200, 10) { n in set { $0.saturation = n } }
+                level("Hue", v.hue.map { $0 == 0 ? "0°" : String(format: "%+d°", $0) } ?? "?", "Shifts every color a little around the color wheel, one way with minus and the other with plus. 0 is the camera's normal.",
+                      v.hue, -14...14, 2) { n in set { $0.hue = n } }
+                level("Bright", v.brightness.map { "\($0)" } ?? "?", "Overall picture brightness on top of exposure, 0 to 14. The camera's normal is 7.",
+                      v.brightness, 0...14, 1) { n in set { $0.brightness = n } }
+                level("Contr.", v.contrast.map { "\($0)" } ?? "?", "Difference between darks and lights, 0 to 14.",
+                      v.contrast, 0...14, 1) { n in set { $0.contrast = n } }
+                if !others.isEmpty {
+                    Button { for o in others { ptz.setExposure(v.look, camera: o.id) } } label: {
+                        Text("Copy color to \(others.count == 1 ? others[0].name : "other cameras")").font(.sans(11, .semibold))
+                            .frame(maxWidth: .infinity).frame(height: 26)
+                            .background(RoundedRectangle(cornerRadius: T.rSM).fill(T.surfaceRaised))
+                            .overlay(RoundedRectangle(cornerRadius: T.rSM).stroke(T.line))
+                    }
+                    .buttonStyle(PressStyle())
+                    .help("Gives \(others.map(\.name).joined(separator: ", ")) this camera's white balance, saturation, hue, brightness and contrast, so the shots match when you cut between them. Exposure is left alone.")
+                }
+            }
+        }
+    }
+
+    /// A setting stepped with minus and plus, within its range.
+    func level(_ label: String, _ text: String, _ help: String, _ value: Int?, _ range: ClosedRange<Int>, _ step: Int,
+               set: @escaping (Int) -> Void) -> some View {
+        HStack(spacing: 4) {
+            Text(label).font(.sans(11, .semibold)).foregroundStyle(T.inkSubtle).frame(width: 46, alignment: .leading)
+            stepButton("minus", "Less") { if let v = value { set(max(range.lowerBound, v - step)) } }
+            Text(text).font(.sans(13, .semibold)).monospacedDigit()
+                .frame(maxWidth: .infinity).frame(height: 28)
+                .background(RoundedRectangle(cornerRadius: T.rSM).fill(T.surfaceSunken))
+            stepButton("plus", "More") { if let v = value { set(min(range.upperBound, v + step)) } }
+        }
+        .help(help)
+        .disabled(value == nil)
     }
 
     func stepButton(_ icon: String, _ help: String, _ action: @escaping () -> Void) -> some View {

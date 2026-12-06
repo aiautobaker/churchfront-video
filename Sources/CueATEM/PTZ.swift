@@ -90,11 +90,28 @@ public struct PTZExposure: Codable, Hashable {
     public var iris: Int?
     public var wb: String?
     public var kelvin: Int?
+    /// Picture color, on cameras that have it (PTZOptics): saturation in percent (60 to 200),
+    /// hue in degrees (-14 to 14, in steps of 2), brightness and contrast as the camera's own
+    /// levels (0 to 14), and red and blue gain (0 to 255) for manual white balance.
+    public var saturation: Int?
+    public var hue: Int?
+    public var brightness: Int?
+    public var contrast: Int?
+    public var redGain: Int?
+    public var blueGain: Int?
     public init(gain: Int? = nil, shutter: Int? = nil, iris: Int? = nil, wb: String? = nil, kelvin: Int? = nil) {
         self.gain = gain; self.shutter = shutter; self.iris = iris; self.wb = wb; self.kelvin = kelvin
     }
     public var hasExposure: Bool { gain != nil || shutter != nil || iris != nil }
-    public var hasWhiteBalance: Bool { wb != nil || kelvin != nil }
+    public var hasWhiteBalance: Bool { wb != nil || kelvin != nil || redGain != nil || blueGain != nil }
+    public var hasColor: Bool { saturation != nil || hue != nil || brightness != nil || contrast != nil }
+    /// Just the color and white balance, for copying a camera's look to another.
+    public var look: PTZExposure {
+        var x = PTZExposure(wb: wb, kelvin: wb == "kelvin" ? kelvin : nil)
+        x.saturation = saturation; x.hue = hue; x.brightness = brightness; x.contrast = contrast
+        if wb == "manual" { x.redGain = redGain; x.blueGain = blueGain }
+        return x
+    }
 }
 
 /// What a camera's exposure is now, and the values it accepts, for the controls.
@@ -108,6 +125,8 @@ public struct CameraExposure: Hashable {
     public var gainIsLevel = false
     /// The camera has one auto exposure mode that takes gain, shutter and iris back together.
     public var hasAutoMode = false
+    /// The camera reports and takes saturation, hue, brightness and contrast.
+    public var hasColor = false
     public var allAuto: Bool { gainAuto && shutterAuto && irisAuto }
     public init() {}
 
@@ -121,6 +140,8 @@ public struct CameraExposure: Hashable {
         case "auto": return "Auto"
         case "daylight": return "Daylight"
         case "tungsten": return "Tungsten"
+        case "manual": return "Manual R/B"
+        case "onepush": return "One push"
         case "kelvin": return kelvin.map { "\($0) K" } ?? "Kelvin"
         case nil: return kelvin.map { "\($0) K" } ?? "?"
         default: return "Custom"
@@ -149,12 +170,14 @@ public struct PTZShot: Codable, Hashable, Identifiable {
     public var exposure: PTZExposure?
     /// Made by a stage scan, not by hand. The next scan replaces these; yours are kept.
     public var auto = false
+    /// The preset number a controller button saves to and recalls (tap to go, hold to save).
+    public var slot: Int?
     public var position: PTZPosition { PTZPosition(pan: pan, tilt: tilt, zoom: zoom) }
 
     public init(name: String, _ p: PTZPosition) { self.name = name; pan = p.pan; tilt = p.tilt; zoom = p.zoom }
     public init(name: String, exposure e: PTZExposure) { self.name = name; kind = .exposure; exposure = e }
 
-    private enum Keys: String, CodingKey { case id, name, kind, pan, tilt, zoom, exposure, auto }
+    private enum Keys: String, CodingKey { case id, name, kind, pan, tilt, zoom, exposure, auto, slot }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
@@ -165,6 +188,7 @@ public struct PTZShot: Codable, Hashable, Identifiable {
         tilt = try c.decodeIfPresent(Int.self, forKey: .tilt) ?? 0
         zoom = try c.decodeIfPresent(Int.self, forKey: .zoom) ?? 0
         auto = try c.decodeIfPresent(Bool.self, forKey: .auto) ?? false
+        slot = try c.decodeIfPresent(Int.self, forKey: .slot)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -173,6 +197,7 @@ public struct PTZShot: Codable, Hashable, Identifiable {
         try c.encode(name, forKey: .name)
         try c.encode(kind, forKey: .kind)
         if auto { try c.encode(true, forKey: .auto) }
+        try c.encodeIfPresent(slot, forKey: .slot)
         if kind == .position {
             try c.encode(pan, forKey: .pan); try c.encode(tilt, forKey: .tilt); try c.encode(zoom, forKey: .zoom)
         } else {
@@ -200,6 +225,8 @@ protocol PTZLink: AnyObject {
     /// that's hundredths of a degree a second (10 to 10000). Used by auto tracking.
     func driveRaw(pan: Int, tilt: Int)
     func zoom(_ v: Double)
+    /// Focus speed from -1 (near) to 1 (far); 0 stops. Puts the lens in manual focus.
+    func focus(_ v: Double)
     func autoFocus(_ on: Bool)
     func focusOnce()
     func home()
@@ -300,8 +327,15 @@ final class VISCALink: PTZLink {
     private var posAsk = 0
     /// Inquiries sent and not yet answered, oldest first. A reply doesn't say what it answers;
     /// see `received` for how it's matched.
-    private enum Inq { case power, panTilt, zoom, aeMode, shutter, iris, gain, wbMode, colorTemp
-        var length: Int { switch self { case .panTilt: return 11; case .zoom, .shutter, .iris, .gain: return 7; default: return 4 } }
+    private enum Inq { case power, panTilt, zoom, aeMode, shutter, iris, gain, wbMode, colorTemp,
+                       saturation, hue, brightness, contrast, redGain, blueGain
+        var length: Int {
+            switch self {
+            case .panTilt: return 11
+            case .zoom, .shutter, .iris, .gain, .saturation, .hue, .brightness, .contrast, .redGain, .blueGain: return 7
+            default: return 4
+            }
+        }
     }
     private var pending: [(kind: Inq, at: Date)] = []
     private let units = VISCAUnits.ptzOptics
@@ -309,8 +343,11 @@ final class VISCALink: PTZLink {
     private var reading = CameraExposure()
     private var aeMode = -1
     private var lastExposure: CameraExposure?
-    /// UDP never says a camera has gone, so it is asked for its power every few seconds and
-    /// counted gone when nothing has come back for a while.
+    /// Whether the camera is still listening. UDP never says a camera has gone, and a TCP
+    /// camera can stop answering without closing the connection (PTZOptics does, with another
+    /// controller such as Companion connected too), so it's asked for its power every few
+    /// seconds when nothing else is going on. After 10 seconds of silence a UDP camera counts
+    /// as gone and a TCP one is dialled again.
     private var lastHeard = Date.distantPast
     private var heartbeat: DispatchSourceTimer?
 
@@ -325,7 +362,15 @@ final class VISCALink: PTZLink {
         t.schedule(deadline: .now() + 4, repeating: 4)
         t.setEventHandler { [weak self] in
             guard let self, self.conn != nil else { return }
-            if Date().timeIntervalSince(self.lastHeard) > 10 { self.online = false }
+            if Date().timeIntervalSince(self.lastHeard) > 10 {
+                if self.camera.proto == .rawTCP, let c = self.conn {
+                    // Nothing back for 10 s on a connection that looks open: dial again.
+                    self.lastHeard = Date()
+                    self.reconnect(c)
+                    return
+                }
+                self.online = false
+            }
             // Only when nothing else is waiting, so its answer can't be taken for another's.
             // (An inquiry unanswered for 1.5 s was lost, as in ask.)
             if let first = self.pending.first, Date().timeIntervalSince(first.at) > 1.5 { self.pending.removeAll() }
@@ -351,6 +396,9 @@ final class VISCALink: PTZLink {
             tcp.keepaliveInterval = 2
             tcp.keepaliveCount = 3
             tcp.connectionTimeout = 5
+            // Each command out at once. Left to batch small packets (Nagle), joystick moves
+            // and stops wait on the camera's acknowledgements and feel late and floaty.
+            tcp.noDelay = true
             params = NWParameters(tls: nil, tcp: tcp)
         }
         let c = NWConnection(host: NWEndpoint.Host(camera.host), port: port, using: params)
@@ -358,7 +406,12 @@ final class VISCALink: PTZLink {
             guard let self, let c, c === self.conn else { return }
             switch st {
             case .ready:
-                if self.camera.proto == .rawTCP { self.online = true; self.readExposure() }
+                if self.camera.proto == .rawTCP {
+                    self.online = true
+                    self.lastHeard = Date()
+                    self.readExposure()
+                    self.startHeartbeat()
+                }
             case .failed, .waiting:
                 self.online = false
                 c.cancel()
@@ -445,7 +498,35 @@ final class VISCALink: PTZLink {
         let ts = tilt == 0 ? 1 : max(1, min(0x14, Int((tilt * tilt * 20).rounded())))
         let p: UInt8 = pan == 0 ? 0x03 : (pan < 0 ? 0x01 : 0x02)
         let t: UInt8 = tilt == 0 ? 0x03 : (tilt > 0 ? 0x01 : 0x02)
-        send([0x81, 0x01, 0x06, 0x01, UInt8(ps), UInt8(ts), p, t, 0xFF])
+        move(0, [0x81, 0x01, 0x06, 0x01, UInt8(ps), UInt8(ts), p, t, 0xFF], stop: pan == 0 && tilt == 0)
+    }
+
+    // Pan and tilt, zoom and focus moves each go out at most once every 20 ms, the newest
+    // replacing one still waiting, and the same move again within 0.4 s is skipped: a stick
+    // makes dozens of tiny changes a second that mostly land on the same camera speed. A
+    // stop is never skipped. Only touched on `queue`.
+    private var lastMove: [Int: (bytes: [UInt8], at: Date)] = [:]
+    private var waitingMove: [Int: [UInt8]] = [:]
+
+    private func move(_ key: Int, _ bytes: [UInt8], stop: Bool) {
+        let now = Date()
+        if let last = lastMove[key] {
+            if !stop, last.bytes == bytes, waitingMove[key] == nil, now.timeIntervalSince(last.at) < 0.4 { return }
+            let wait = 0.02 - now.timeIntervalSince(last.at)
+            if wait > 0 {
+                if waitingMove[key] == nil {
+                    queue.asyncAfter(deadline: .now() + wait) { [weak self] in
+                        guard let self, let b = self.waitingMove.removeValue(forKey: key) else { return }
+                        self.lastMove[key] = (b, Date())
+                        self.send(b)
+                    }
+                }
+                waitingMove[key] = bytes
+                return
+            }
+        }
+        lastMove[key] = (bytes, now)
+        send(bytes)
     }
 
     func driveRaw(pan: Int, tilt: Int) {
@@ -455,12 +536,21 @@ final class VISCALink: PTZLink {
 
     func zoom(_ v: Double) {
         let p = UInt8(min(7, max(0, Int((abs(v) * 7).rounded()))))
-        if v == 0 { send([0x81, 0x01, 0x04, 0x07, 0x00, 0xFF]) }
-        else { send([0x81, 0x01, 0x04, 0x07, (v > 0 ? 0x20 : 0x30) | p, 0xFF]) }
+        if v == 0 { move(1, [0x81, 0x01, 0x04, 0x07, 0x00, 0xFF], stop: true) }
+        else { move(1, [0x81, 0x01, 0x04, 0x07, (v > 0 ? 0x20 : 0x30) | p, 0xFF], stop: false) }
     }
 
-    func autoFocus(_ on: Bool) { send([0x81, 0x01, 0x04, 0x38, on ? 0x02 : 0x03, 0xFF]) }
+    func autoFocus(_ on: Bool) { manualFocus = !on; send([0x81, 0x01, 0x04, 0x38, on ? 0x02 : 0x03, 0xFF]) }
     func focusOnce() { send([0x81, 0x01, 0x04, 0x18, 0x01, 0xFF]) }
+    /// Whether CueVideo has put the lens in manual focus, so a focus move needn't say so again.
+    private var manualFocus = false
+    func focus(_ v: Double) {
+        if v == 0 { move(2, [0x81, 0x01, 0x04, 0x08, 0x00, 0xFF], stop: true); return }
+        // Focus moves only take in manual focus.
+        if !manualFocus { manualFocus = true; send([0x81, 0x01, 0x04, 0x38, 0x03, 0xFF]) }
+        let p = UInt8(min(7, max(0, Int((abs(v) * 7).rounded()))))
+        move(2, [0x81, 0x01, 0x04, 0x08, (v > 0 ? 0x20 : 0x30) | p, 0xFF], stop: false)
+    }
     func home() { send([0x81, 0x01, 0x06, 0x04, 0xFF]) }
     func recall(_ n: Int) { send([0x81, 0x01, 0x04, 0x3F, 0x02, UInt8(clamping: n - 1 + camera.firstPreset), 0xFF]) }
     func store(_ n: Int) { send([0x81, 0x01, 0x04, 0x3F, 0x01, UInt8(clamping: n - 1 + camera.firstPreset), 0xFF]) }
@@ -525,6 +615,7 @@ final class VISCALink: PTZLink {
                 return v >= 0x8000 ? v - 0x10000 : v
             }
             let low = m.count == 7 ? (Int(m[4] & 0x0F) << 4) | Int(m[5] & 0x0F) : Int(m[2])
+            // A 7-byte reply's last two nibbles, for the color settings.
             switch kind {
             case .power: break   // only asked to know the camera answers
             case .panTilt, .zoom:
@@ -542,8 +633,16 @@ final class VISCALink: PTZLink {
             case .shutter: reading.value.shutter = units.shutter[low]
             case .iris: reading.value.iris = units.iris[low]
             case .gain: reading.value.gain = low
+            // PTZOptics: saturation 0 (60%) to 14 (200%), hue 0 (-14°) to 14 (+14°).
+            case .saturation: reading.value.saturation = 60 + low * 10
+            case .hue: reading.value.hue = (low - 7) * 2
+            case .brightness: reading.value.brightness = low
+            case .contrast: reading.value.contrast = low
+            case .redGain: reading.value.redGain = low
+            case .blueGain: reading.value.blueGain = low; reading.hasColor = true
             case .wbMode:
-                reading.value.wb = [0x00: "auto", 0x01: "tungsten", 0x02: "daylight", 0x20: "kelvin"][low] ?? "custom"
+                // Indoor and outdoor are PTZOptics' names for tungsten and daylight.
+                reading.value.wb = [0x00: "auto", 0x01: "tungsten", 0x02: "daylight", 0x03: "onepush", 0x05: "manual", 0x20: "kelvin"][low] ?? "custom"
             case .colorTemp:
                 reading.value.kelvin = min(units.kelvinTop, units.kelvinBase + low * units.kelvinStep)
                 reading.gainIsLevel = true
@@ -565,6 +664,12 @@ final class VISCALink: PTZLink {
         ask(.shutter, [0x81, 0x09, 0x04, 0x4A, 0xFF])
         ask(.iris, [0x81, 0x09, 0x04, 0x4B, 0xFF])
         ask(.gain, [0x81, 0x09, 0x04, 0x4C, 0xFF])
+        ask(.saturation, [0x81, 0x09, 0x04, 0x49, 0xFF])
+        ask(.hue, [0x81, 0x09, 0x04, 0x4F, 0xFF])
+        ask(.brightness, [0x81, 0x09, 0x04, 0xA1, 0xFF])
+        ask(.contrast, [0x81, 0x09, 0x04, 0xA2, 0xFF])
+        ask(.redGain, [0x81, 0x09, 0x04, 0x43, 0xFF])
+        ask(.blueGain, [0x81, 0x09, 0x04, 0x44, 0xFF])
         ask(.wbMode, [0x81, 0x09, 0x04, 0x35, 0xFF])
         ask(.colorTemp, [0x81, 0x09, 0x04, 0x20, 0xFF])
     }
@@ -591,9 +696,20 @@ final class VISCALink: PTZLink {
             let p = max(0, min((units.kelvinTop - units.kelvinBase) / units.kelvinStep, (k - units.kelvinBase) / units.kelvinStep))
             send([0x81, 0x01, 0x04, 0x35, 0x20, 0xFF])
             send([0x81, 0x01, 0x04, 0x20, UInt8((p >> 4) & 0x0F), UInt8(p & 0x0F), 0xFF])
-        } else if let m = e.wb, let code: UInt8 = ["auto": 0x00, "tungsten": 0x01, "daylight": 0x02][m] {
+        } else if e.wb == "manual" || (e.wb == nil && (e.redGain != nil || e.blueGain != nil)) {
+            // Manual white balance: red and blue gain, 0 to 255.
+            send([0x81, 0x01, 0x04, 0x35, 0x05, 0xFF])
+            if let r = e.redGain { direct(0x43, max(0, min(255, r))) }
+            if let b = e.blueGain { direct(0x44, max(0, min(255, b))) }
+        } else if let m = e.wb, let code: UInt8 = ["auto": 0x00, "tungsten": 0x01, "daylight": 0x02, "onepush": 0x03][m] {
             send([0x81, 0x01, 0x04, 0x35, code, 0xFF])
+            if m == "onepush" { send([0x81, 0x01, 0x04, 0x10, 0x05, 0xFF]) }  // and take the reading now
         }
+        // Color: saturation and hue take one nibble, brightness and contrast two.
+        if let v = e.saturation { send([0x81, 0x01, 0x04, 0x49, 0, 0, 0, UInt8(max(0, min(14, (v - 60 + 5) / 10))), 0xFF]) }
+        if let v = e.hue { send([0x81, 0x01, 0x04, 0x4F, 0, 0, 0, UInt8(max(0, min(14, Int((Double(v) / 2).rounded()) + 7))), 0xFF]) }
+        if let v = e.brightness { direct(0xA1, max(0, min(14, v))) }
+        if let v = e.contrast { direct(0xA2, max(0, min(14, v))) }
         // Read back what the camera actually took, once the commands have gone.
         queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.readExposure() }
     }
@@ -897,6 +1013,8 @@ final class CanonLink: PTZLink {
     }
 
     func autoFocus(_ on: Bool) { control("focus=\(on ? "auto" : "manual")") }
+    // Canon focus moves aren't wired up yet; game controllers' focus axes do nothing on a Canon.
+    func focus(_ v: Double) {}
     func focusOnce() { control("focus.action=one_shot") }
     func home() { control("pan=0&tilt=0") }
     func recall(_ n: Int) { control("p=\(n)") }
@@ -1150,6 +1268,24 @@ public final class PTZController: ObservableObject {
         with(camera) { $0.zoom(z * k) }
     }
     public func autoFocus(_ on: Bool, camera: UUID? = nil) { with(camera) { $0.autoFocus(on) } }
+
+    /// From a game controller: pan and tilt, zoom and focus, each a fraction of the camera's
+    /// top speed from -1 to 1, sent as given. The controller has its own dead zones, curves and
+    /// top speeds, so the overall manual speed doesn't apply. Counts as a manual move (auto
+    /// tracking hands the camera back), and works on Live: a person is holding the stick.
+    ///
+    /// The links square pan and tilt into the camera's speed steps (for the on-screen
+    /// joystick's feel), so the square root goes in here and the speed comes out as asked.
+    public func padDrive(camera id: UUID, pan: Double, tilt: Double) {
+        func root(_ v: Double) -> Double { v == 0 ? 0 : (v < 0 ? -1 : 1) * min(1, abs(v)).squareRoot() }
+        if pan != 0 || tilt != 0 { manual(id); moving.insert(id) } else { moving.remove(id) }
+        with(id) { $0.drive(pan: root(pan), tilt: root(tilt)) }
+    }
+    public func padZoom(camera id: UUID, _ v: Double) {
+        if v != 0 { zooming.insert(id); onManualZoom?(id) } else { zooming.remove(id) }
+        with(id) { $0.zoom(max(-1, min(1, v))) }
+    }
+    public func padFocus(camera id: UUID, _ v: Double) { with(id) { $0.focus(max(-1, min(1, v))) } }
     public func focusOnce(camera: UUID? = nil) { with(camera) { $0.focusOnce() } }
     public func home(camera: UUID? = nil) { manual(camera); with(camera) { $0.home() } }
 
@@ -1175,6 +1311,12 @@ public final class PTZController: ObservableObject {
             if let i = e.iris { x.value.iris = i; x.irisAuto = false }
             if let k = e.kelvin, e.wb == nil || e.wb == "kelvin" { x.value.wb = "kelvin"; x.value.kelvin = k }
             else if let m = e.wb { x.value.wb = m }
+            if let v = e.saturation { x.value.saturation = v }
+            if let v = e.hue { x.value.hue = v }
+            if let v = e.brightness { x.value.brightness = v }
+            if let v = e.contrast { x.value.contrast = v }
+            if let v = e.redGain { x.value.redGain = v }
+            if let v = e.blueGain { x.value.blueGain = v }
             exposure[id] = x
         }
         with(camera) { $0.setExposure(e) }
@@ -1226,6 +1368,33 @@ public final class PTZController: ObservableObject {
                         if !name.isEmpty { self.cameras[i].shots[j].name = name }
                     } else {
                         self.cameras[i].shots.append(PTZShot(name: name.isEmpty ? "Shot \(self.cameras[i].shots.count + 1)" : name, p))
+                    }
+                    done?(true)
+                }
+            }
+        }
+    }
+
+    /// The shot saved in preset number `n` on a camera, if any.
+    public func slotShot(_ n: Int, camera id: UUID) -> PTZShot? {
+        cameras.first { $0.id == id }?.shots.first { $0.slot == n && $0.kind == .position }
+    }
+
+    /// Saves where the camera is now as preset number `n` (position only: pan, tilt and zoom,
+    /// so recalling it never changes the camera's color or exposure). Replaces what was there.
+    /// Calls back on main with false if the camera couldn't say where it is.
+    public func saveSlot(_ n: Int, camera id: UUID, done: ((Bool) -> Void)? = nil) {
+        queue.async {
+            guard let l = self.links[id] else { DispatchQueue.main.async { done?(false) }; return }
+            l.readShotPosition { p in
+                DispatchQueue.main.async {
+                    guard let p, let i = self.cameras.firstIndex(where: { $0.id == id }) else { done?(false); return }
+                    if let j = self.cameras[i].shots.firstIndex(where: { $0.slot == n && $0.kind == .position }) {
+                        self.cameras[i].shots[j].pan = p.pan; self.cameras[i].shots[j].tilt = p.tilt; self.cameras[i].shots[j].zoom = p.zoom
+                    } else {
+                        var shot = PTZShot(name: "Preset \(n)", p)
+                        shot.slot = n
+                        self.cameras[i].shots.append(shot)
                     }
                     done?(true)
                 }
