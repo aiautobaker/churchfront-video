@@ -123,8 +123,8 @@ struct PadSetup: Codable, Equatable, Identifiable {
     /// Two-person mode: this controller only flies cameras, switching between them itself,
     /// and never changes Next or Live (someone else runs the switcher).
     var camerasOnly = false
-    /// Adds this controller's name to the label of the camera it flies, on the switcher's
-    /// multiview ("Camera 1 [DualSense]").
+    /// Renames the camera it flies to "Controller" on the switcher (and so on its multiview)
+    /// while it flies it.
     var multiviewMarker = false
     /// What to call it ("Austin's"), and its color ("#FF6A00") for its badge and light bar.
     var label: String?
@@ -392,37 +392,31 @@ final class PadHub: ObservableObject {
         set { UserDefaults.standard.set(Dictionary(uniqueKeysWithValues: newValue.map { ("\($0.key)", $0.value) }), forKey: Self.originalsKey) }
     }
 
-    /// The camera each marking controller flies gets its name in the switcher's label for that
-    /// input, which the multiview shows; every other input marked before gets its own name back.
+    /// The camera each marking controller flies is called "Controller" on the switcher, which
+    /// the multiview shows; every other input marked before gets its own name back.
     private func refreshMarkers() {
         let s = booth.atem.state
         guard !s.inputs.isEmpty, !store.readOnly else { return }  // not connected yet
-        var who: [Int: [String]] = [:]
+        var marked = Set<Int>()
         for pad in pads {
-            let p = setup(pad.id)
-            guard p.multiviewMarker, let input = camera(for: pad.id)?.atemInput else { continue }
-            who[input, default: []].append(p.displayName)
+            guard setup(pad.id).multiviewMarker, let input = camera(for: pad.id)?.atemInput else { continue }
+            marked.insert(input)
         }
         var orig = originals
-        for (input, name) in orig where who[input] == nil {
+        for (input, name) in orig where !marked.contains(input) {
             if s.inputs[input]?.long != name { booth.atem.setInputName(input, long: name) }
             orig[input] = nil
         }
-        for (input, names) in who {
+        for input in marked {
             guard let current = s.inputs[input]?.long else { continue }
-            let base = orig[input] ?? current
-            orig[input] = base
-            let label = Self.markedName(base, names.joined(separator: "+"))
-            if current != label { booth.atem.setInputName(input, long: label) }
+            if orig[input] == nil { orig[input] = current }
+            if current != Self.markerName { booth.atem.setInputName(input, long: Self.markerName) }
         }
         if orig != originals { originals = orig }
     }
 
-    /// "Camera 1" and "DualSense" make "Camera 1 [DualSense]", within the switcher's 20 characters.
-    static func markedName(_ base: String, _ who: String) -> String {
-        let tag = " [" + String(who.prefix(14)) + "]"
-        return String((String(base.prefix(max(0, 20 - tag.count))) + tag).prefix(20))
-    }
+    /// What the controlled camera is called on the switcher while a controller flies it.
+    static let markerName = "Controller"
 
     /// Puts back every name CueVideo changed (CueVideo quitting).
     func restoreMarkers() {

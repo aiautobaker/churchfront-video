@@ -91,7 +91,7 @@ private struct PadCard: View {
                     Text("Show on multiview").font(.sans(12, .semibold))
                 }
                 .toggleStyle(.switch).controlSize(.small)
-                .help("Adds this controller's name to the label of the camera it's flying, so the switcher's multiview shows it: \"\(PadHub.markedName("Camera 1", s.displayName))\". The real name comes back when it moves to another camera, disconnects, or Churchfront Video quits. The label is the switcher's own input name, so ATEM Software Control and Companion show it too while it's there.")
+                .help("The camera this controller is flying is called \"\(PadHub.markerName)\" on the switcher, so its multiview shows which one it is. The real name comes back when the controller moves to another camera, disconnects, or Churchfront Video quits. It's the switcher's own input name, so ATEM Software Control and Companion show it too while it's there.")
                 if let p = pad, !p.lastInput.isEmpty {
                     Text("Last: \(p.lastInput)").font(.sans(12)).foregroundStyle(T.inkSubtle).lineLimit(1)
                 }
