@@ -126,7 +126,7 @@ struct RouteButton: Codable, Hashable, Identifiable {
 ///       "sources": [ { "input": 9, "label": "Cam 1" }, { "input": 3, "label": "Graphics", "ndi": "GRAPHICS-MAC (CueScreens Stream)" } ],
 ///       "cameras": [ { "name": "Cam 1", "host": "192.168.1.91", "proto": "canonXC", "atemInput": 9 } ],
 ///       "keys": [ { "label": "Lower thirds", "me": 1, "keyer": 1, "ndi": "GRAPHICS-MAC (CueScreens Lower Thirds)" } ],
-///       "trackSpeed": 1, "ptzSpeed": 1, "trackTilt": true, "trackZoom": true,
+///       "trackSpeed": 1, "ptzSpeed": 1, "trackTilt": true, "trackZoom": true, "cameraPicksNext": true,
 ///       "mixNames": [ "Live stream", "Side screens" ],
 ///       "screens": [ { "name": "Lobby TVs", "aux": [4, 5], "note": "Converters 4 and 5" } ],
 ///       "routes": [ { "label": "Lobby: stream", "set": [ { "aux": 4, "source": 10010 }, { "aux": 5, "source": 10010 } ] } ]
@@ -148,6 +148,11 @@ struct CueConfig: Codable, Equatable {
     var trackSpeed = 1.0
     /// Overall speed of manual camera control (joystick, zoom, arrow keys), 0.25 to 2.
     var ptzSpeed = 1.0
+    /// Whether picking a camera to control (its name in the shots grid, or [ and ]) also puts
+    /// it on Next. On (the default): the joystick, zoom and exposure always drive the camera
+    /// on Next. Off: the operator bounces between cameras to frame them, and Next stays where
+    /// it is; the source tiles and number keys still put things on Next.
+    var cameraPicksNext = true
     var trackTilt = true
     /// Auto tracking zooms to hold the shot size (shoulders, waist or full length) as people
     /// move nearer or farther. Off: zoom is left entirely to the volunteer.
@@ -167,7 +172,7 @@ struct CueConfig: Codable, Equatable {
 
     init() {}
 
-    private enum Keys: String, CodingKey { case atemHost, me, sources, cameras, keys, trackSpeed, ptzSpeed, trackTilt, trackZoom, mixNames, pictures, screens, routes, framing, trackTuning }
+    private enum Keys: String, CodingKey { case atemHost, me, sources, cameras, keys, trackSpeed, ptzSpeed, cameraPicksNext, trackTilt, trackZoom, mixNames, pictures, screens, routes, framing, trackTuning }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -178,6 +183,7 @@ struct CueConfig: Codable, Equatable {
         keys = try c.decodeIfPresent([KeyButton].self, forKey: .keys) ?? []
         trackSpeed = min(4, max(0.5, try c.decodeIfPresent(Double.self, forKey: .trackSpeed) ?? 1))
         ptzSpeed = min(2, max(0.25, try c.decodeIfPresent(Double.self, forKey: .ptzSpeed) ?? 1))
+        cameraPicksNext = try c.decodeIfPresent(Bool.self, forKey: .cameraPicksNext) ?? true
         trackTilt = try c.decodeIfPresent(Bool.self, forKey: .trackTilt) ?? true
         trackZoom = try c.decodeIfPresent(Bool.self, forKey: .trackZoom) ?? true
         mixNames = try c.decodeIfPresent([String].self, forKey: .mixNames) ?? []

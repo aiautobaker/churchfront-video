@@ -261,6 +261,19 @@ struct SetupTab: View {
                 } label: { Label("Add a camera", systemImage: "plus") }
                 .buttonStyle(CueButton())
             }
+            Card(title: "Picking a camera",
+                 help: "How the operator picks which camera the joystick, zoom, arrow keys and exposure drive: by its name in the Shots grid, or with the [ and ] keys. The source tiles and number keys always put a source on Next.") {
+                labeled("Puts it on Next") {
+                    Toggle("", isOn: Binding(get: { store.config.cameraPicksNext }, set: { v in store.update { $0.cameraPicksNext = v } }))
+                        .toggleStyle(.switch).controlSize(.small).labelsHidden()
+                    Text(store.config.cameraPicksNext
+                         ? "On: picking a camera puts it on Next, and the controls always drive the camera on Next."
+                         : "Off: bounce between cameras to frame them without touching Next. The controls can drive a camera that's on Live.")
+                        .font(.sans(12)).foregroundStyle(store.config.cameraPicksNext ? T.inkSubtle : T.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: 760, alignment: .leading)
             Card(title: "Camera admin login",
                  help: "Only needed to delete or change presets stored on the cameras themselves. Saved in this Mac's Keychain, not in the setup file. One login for every Canon camera. macOS may ask for this Mac's password the first time Churchfront Video uses it after an update.") {
                 CameraLoginRow()

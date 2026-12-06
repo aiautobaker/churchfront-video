@@ -14,7 +14,10 @@ Churchfront Lights, Churchfront Tracks). Native macOS 14+, SwiftUI.
   - One window with two views, switched in the top bar or the View menu:
     - **Operator** (⌘1, where it always opens), for the booth volunteer: Next and
       Live monitors, the source row, then exposure, saved shots, the joystick and
-      Fade / Cut / Black / key buttons. Camera controls always act on the camera on Next.
+      Fade / Cut / Black / key buttons. Camera controls act on the camera on Next by
+      default. Turn off Setup > Cameras > "Picking a camera puts it on Next" to let the
+      operator bounce between cameras (their names in Shots, or [ and ]) and frame them
+      without changing Next.
     - **Engineer** (⌘2), for whoever sets the system up, with a page each for Stage
       scan (⇧⌘S), Routing (⇧⌘R), the Full switcher (⇧⌘K: keys, DSKs, styles, T-bar,
       macros, aux), Setup (⌘,: switcher, source row, key buttons, cameras and their
@@ -22,8 +25,8 @@ Churchfront Lights, Churchfront Tracks). Native macOS 14+, SwiftUI.
       across the top shows what's Live and Next. Space, Return, the number keys and
       the arrows do nothing here.
   - Menu bar: **View** (Operator, Engineer), **Switcher** (Cut, Fade, Fade to Black,
-    key buttons), **Camera** (Track ⌘T, Stop All Tracking ⌘., Follow by Name, Focus
-    ⇧⌘F) and **Engineer** (its pages). Switcher and Camera only act from the Operator view.
+    key buttons), **Camera** (Track ⌘T, Stop All Tracking ⌘., Follow by Name, previous or
+    next camera ([ and ]), Focus ⇧⌘F) and **Engineer** (its pages). Switcher and Camera only act from the Operator view.
 - `Sources/CueVideoMCP`: the MCP server Claude uses (see below).
 
 Build: `./build.sh` (or `./build.sh debug`) makes `Churchfront Video.app`. Inside it, the

@@ -34,7 +34,7 @@ struct VolunteerView: View {
                         // Exposure for the camera on Next, shown when wanted, so the shot grid
                         // gets the room the rest of the time.
                         PillButton(title: "Exposure", icon: "camera.aperture", active: showExposure) { showExposure.toggle() }
-                            .help(showExposure ? "Hide exposure" : "Show gain, shutter, iris and white balance for the camera on Next")
+                            .help(showExposure ? "Hide exposure" : (booth.cameraPicksNext ? "Show gain, shutter, iris and white balance for the camera on Next" : "Show gain, shutter, iris and white balance for the camera being controlled"))
                     }
                     HStack(alignment: .top, spacing: T.s4) {
                         if showExposure { ExposurePanel() }
@@ -49,10 +49,13 @@ struct VolunteerView: View {
             .frame(height: 290)
             .background(T.surface)
         }
-        // The camera controls always drive whatever camera is on Next, so the Live
-        // camera can't be moved by accident.
-        .onAppear { ptz.follow(atemInput: atem.state.preview[booth.me]) }
-        .onChange(of: atem.state.preview[booth.me]) { _, v in ptz.follow(atemInput: v) }
+        // By default the camera controls drive whatever camera is on Next, so the Live
+        // camera can't be moved by accident. With "Picking a camera puts it on Next" off in
+        // Setup, they drive the camera the operator picked, and Next changes leave it alone.
+        .onAppear { booth.settleControlledCamera() }
+        .onChange(of: atem.state.preview[booth.me]) { _, v in if booth.cameraPicksNext { ptz.follow(atemInput: v) } }
+        .onChange(of: store.config.cameraPicksNext) { _, _ in booth.settleControlledCamera() }
+        .onChange(of: ptz.cameras.map(\.id)) { _, _ in booth.settleControlledCamera() }
     }
 }
 
@@ -265,18 +268,16 @@ struct SourceTile: View {
     }
 }
 
-/// Step 2: frame the camera that's on Next.
+/// Step 2: frame the camera that's on Next (or, with "Picking a camera puts it on Next" off,
+/// the camera the operator picked).
 struct FramePanel: View {
     @EnvironmentObject var booth: Booth
     @EnvironmentObject var atem: ATEMClient
     @EnvironmentObject var ptz: PTZController
     @EnvironmentObject var store: ConfigStore
 
-    /// The camera on Next, if Next is a camera.
-    var target: PTZCamera? {
-        guard let i = atem.state.preview[booth.me] else { return nil }
-        return ptz.cameras.first { $0.atemInput == i && !$0.host.isEmpty }
-    }
+    /// The camera the controls drive, if any.
+    var target: PTZCamera? { booth.controlledCamera }
 
     var body: some View {
         VStack(alignment: .leading, spacing: T.s3) {
@@ -287,6 +288,11 @@ struct FramePanel: View {
                 VStack(alignment: .leading, spacing: T.s2) {
                     SmallButton("Focus") { ptz.focusOnce() }.frame(width: 140)
                     if let t = target { TrackButton(camera: t).frame(width: 140) }
+                    if !booth.cameraPicksNext, let i = target?.atemInput, (atem.state.tally[i] ?? 0) & 1 != 0 {
+                        Text("On Live. Everyone watching sees it move.")
+                            .font(.sans(11, .semibold)).foregroundStyle(T.program).frame(width: 140, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if let t = target, !ptz.online.contains(t.id) {
                         Text("Not answering").font(.sans(11, .semibold)).foregroundStyle(T.warning)
                     } else if let t = target, !ptz.hasControl(t) {
@@ -301,7 +307,7 @@ struct FramePanel: View {
             CameraSpeedDial()
             .overlay {
                 if target == nil {
-                    Text("Put a camera on Next to frame it")
+                    Text(booth.cameraPicksNext ? "Put a camera on Next to frame it" : "Pick a camera to frame it")
                         .font(.sans(13, .semibold)).foregroundStyle(T.ink)
                         .padding(.horizontal, T.s3).padding(.vertical, T.s2)
                         .background(RoundedRectangle(cornerRadius: T.rMD).fill(T.surfaceRaised))
@@ -338,7 +344,8 @@ struct CameraSpeedDial: View {
     }
 }
 
-/// Names the camera that exposure and saved shots act on: always the one on Next.
+/// Names the camera that the joystick and exposure act on: the one on Next, or with
+/// "Picking a camera puts it on Next" off, the one the operator picked.
 struct NextCameraHeader: View {
     @EnvironmentObject var booth: Booth
     @EnvironmentObject var atem: ATEMClient
@@ -347,36 +354,45 @@ struct NextCameraHeader: View {
 
     var body: some View {
         let next = atem.state.preview[booth.me]
-        let cam = ptz.cameras.first { $0.atemInput == next && !$0.host.isEmpty }
+        let picks = booth.cameraPicksNext
+        let cam = booth.controlledCamera
+        let live = cam?.atemInput.map { (atem.state.tally[$0] ?? 0) & 1 != 0 } ?? false
+        let onNext = cam?.atemInput != nil && cam?.atemInput == next
         HStack(spacing: T.s2) {
             Image(systemName: cam == nil ? "video.slash" : "video.fill").font(.system(size: 13, weight: .semibold))
-            Text(cam?.name ?? "No camera on Next").font(.sans(16, .bold))
+            Text(cam?.name ?? (picks ? "No camera on Next" : "No camera picked")).font(.sans(16, .bold))
             if cam != nil {
-                Text("ON NEXT").font(.sans(10, .bold)).tracking(1).foregroundStyle(T.onAction)
-                    .padding(.horizontal, 6).frame(height: 18)
-                    .background(RoundedRectangle(cornerRadius: T.rSM).fill(T.preview))
-            } else {
+                if live && !picks { tag("ON LIVE", T.program, .white) }
+                if onNext { tag("ON NEXT", T.preview, T.onAction) }
+                if !picks && !live && !onNext { tag("CONTROLLING", T.accent, T.onAction) }
+            } else if picks {
                 Text(store.label(next, atem.state)).font(.sans(13)).foregroundStyle(T.inkSubtle)
             }
         }
         .foregroundStyle(cam == nil ? T.inkMuted : T.ink)
         .padding(.horizontal, T.s3).frame(height: 32)
         .background(RoundedRectangle(cornerRadius: T.rMD).fill(T.surfaceSunken))
-        .overlay(RoundedRectangle(cornerRadius: T.rMD).stroke(cam == nil ? T.line : T.preview, lineWidth: cam == nil ? 1 : 2))
-        .help("Exposure and saved shots below act on the camera that's on Next.")
+        .overlay(RoundedRectangle(cornerRadius: T.rMD)
+            .stroke(cam == nil ? T.line : (live && !picks ? T.program : (onNext ? T.preview : T.accent)), lineWidth: cam == nil ? 1 : 2))
+        .help(picks ? "The joystick and exposure act on the camera that's on Next."
+                    : "The joystick and exposure act on this camera. Pick another by its name in Shots, or with [ and ]. Next stays where it is.")
+    }
+
+    func tag(_ s: String, _ fill: Color, _ ink: Color) -> some View {
+        Text(s).font(.sans(10, .bold)).tracking(1).foregroundStyle(ink)
+            .padding(.horizontal, 6).frame(height: 18)
+            .background(RoundedRectangle(cornerRadius: T.rSM).fill(fill))
     }
 }
 
-/// Bottom left: exposure for the camera on Next.
+/// Bottom left: exposure for the camera being controlled (the one on Next by default).
 struct ExposurePanel: View {
     @EnvironmentObject var booth: Booth
     @EnvironmentObject var atem: ATEMClient
     @EnvironmentObject var ptz: PTZController
+    @EnvironmentObject var store: ConfigStore
 
-    var target: PTZCamera? {
-        guard let i = atem.state.preview[booth.me] else { return nil }
-        return ptz.cameras.first { $0.atemInput == i && !$0.host.isEmpty }
-    }
+    var target: PTZCamera? { booth.controlledCamera }
 
     var body: some View {
         VStack(alignment: .leading, spacing: T.s3) {
@@ -387,7 +403,7 @@ struct ExposurePanel: View {
                     ExposureShots(camera: t)
                 }
             } else {
-                Text(target == nil ? "Put a camera on Next" : "Not available for this camera")
+                Text(target == nil ? (booth.cameraPicksNext ? "Put a camera on Next" : "Pick a camera") : "Not available for this camera")
                     .font(.sans(12)).foregroundStyle(T.inkSubtle).frame(width: 200, alignment: .leading)
             }
         }
@@ -645,6 +661,8 @@ struct PresetGrid: View {
 
     func onLive(_ c: PTZCamera) -> Bool { c.atemInput.map { (atem.state.tally[$0] ?? 0) & 1 != 0 } ?? false }
     func onNext(_ c: PTZCamera) -> Bool { c.atemInput == atem.state.preview[booth.me] }
+    /// With "Picking a camera puts it on Next" off: the camera the joystick drives.
+    func controlling(_ c: PTZCamera) -> Bool { !booth.cameraPicksNext && booth.controlledCamera?.id == c.id }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -694,24 +712,29 @@ struct PresetGrid: View {
     }
 
     func row(_ c: PTZCamera) -> some View {
-        let live = onLive(c), next = onNext(c)
+        let live = onLive(c), next = onNext(c), ctrl = controlling(c)
         return HStack(spacing: 6) {
-            // The camera: tap to put it on Next.
-            Button { if let i = c.atemInput { atem.setPreview(i, me: booth.me) } } label: {
+            // The camera: tap to put it on Next, or with "Picking a camera puts it on Next"
+            // off, to drive it with the joystick without changing Next.
+            Button { booth.pickCamera(c) } label: {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(c.name).font(.sans(13, .bold)).lineLimit(1)
+                    HStack(spacing: 4) {
+                        Text(c.name).font(.sans(13, .bold)).lineLimit(1)
+                        if ctrl { Image(systemName: "dot.arrowtriangles.up.right.down.left.circle").font(.system(size: 11, weight: .bold)).foregroundStyle(T.accent) }
+                    }
                     Text(live ? "LIVE" : (next ? "NEXT" : " ")).font(.sans(9, .bold)).tracking(0.8)
                         .foregroundStyle(live ? T.program : T.preview)
                 }
                 .foregroundStyle(T.ink)
                 .padding(.horizontal, 8)
                 .frame(width: 82, height: 40, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: T.rMD).fill(T.surfaceSunken))
-                .overlay(RoundedRectangle(cornerRadius: T.rMD).stroke(live ? T.program : (next ? T.preview : T.line), lineWidth: live || next ? 2 : 1))
+                .background(RoundedRectangle(cornerRadius: T.rMD).fill(ctrl ? T.accent.opacity(0.18) : T.surfaceSunken))
+                .overlay(RoundedRectangle(cornerRadius: T.rMD)
+                    .stroke(ctrl ? T.accent : (live ? T.program : (next ? T.preview : T.line)), lineWidth: ctrl || live || next ? 2 : 1))
                 .contentShape(Rectangle())
             }
             .buttonStyle(PressStyle())
-            .help("Put \(c.name) on Next")
+            .help(booth.cameraPicksNext ? "Put \(c.name) on Next" : "Frame \(c.name) with the joystick (Next stays where it is)")
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(c.shots.filter { $0.kind == .position }) { s in
