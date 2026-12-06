@@ -123,8 +123,8 @@ struct PadSetup: Codable, Equatable, Identifiable {
     /// Two-person mode: this controller only flies cameras, switching between them itself,
     /// and never changes Next or Live (someone else runs the switcher).
     var camerasOnly = false
-    /// Renames the camera it flies to "Controller" on the switcher (and so on its multiview)
-    /// while it flies it.
+    /// Marks the camera it flies on the switcher (and so on its multiview) with "(+)" in
+    /// front of its name while it flies it.
     var multiviewMarker = false
     /// What to call it ("Austin's"), and its color ("#FF6A00") for its badge and light bar.
     var label: String?
@@ -392,8 +392,8 @@ final class PadHub: ObservableObject {
         set { UserDefaults.standard.set(Dictionary(uniqueKeysWithValues: newValue.map { ("\($0.key)", $0.value) }), forKey: Self.originalsKey) }
     }
 
-    /// The camera each marking controller flies is called "Controller" on the switcher, which
-    /// the multiview shows; every other input marked before gets its own name back.
+    /// The camera each marking controller flies gets "(+)" before its name on the switcher,
+    /// which the multiview shows; every other input marked before gets its own name back.
     private func refreshMarkers() {
         let s = booth.atem.state
         guard !s.inputs.isEmpty, !store.readOnly else { return }  // not connected yet
@@ -409,14 +409,17 @@ final class PadHub: ObservableObject {
         }
         for input in marked {
             guard let current = s.inputs[input]?.long else { continue }
-            if orig[input] == nil { orig[input] = current }
-            if current != Self.markerName { booth.atem.setInputName(input, long: Self.markerName) }
+            let base = orig[input] ?? current
+            orig[input] = base
+            let label = Self.markedName(base)
+            if current != label { booth.atem.setInputName(input, long: label) }
         }
         if orig != originals { originals = orig }
     }
 
-    /// What the controlled camera is called on the switcher while a controller flies it.
-    static let markerName = "Controller"
+    /// What the controlled camera is called on the switcher while a controller flies it:
+    /// "Camera 1" becomes "(+) Camera 1", within the switcher's 20 characters.
+    static func markedName(_ base: String) -> String { String(("(+) " + base).prefix(20)) }
 
     /// Puts back every name CueVideo changed (CueVideo quitting).
     func restoreMarkers() {
