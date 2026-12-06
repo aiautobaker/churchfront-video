@@ -5,3 +5,6 @@ Churchfront Video.app/
 *.xcodeproj/
 .DS_Store
 __pycache__/
+
+# Calibration results (they name the cameras by address)
+Tools/visca_calibration_*.json

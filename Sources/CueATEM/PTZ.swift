@@ -273,13 +273,23 @@ public struct VISCAUnits {
     public var gainMax = 0
     /// Color temperature: position 0 is kelvinBase, each step kelvinStep more, up to kelvinTop.
     public var kelvinBase = 2500, kelvinStep = 100, kelvinTop = 8000
+    /// Measured: horizontal angle of view (degrees) at zoom positions, wide to tele. When
+    /// given, used in place of the wideFOV and zoomRatio estimate.
+    public var fovTable: [(zoom: Double, deg: Double)] = []
+    /// Measured: degrees a second at each pan and tilt speed step (steps in between are
+    /// filled in). Lets auto tracking ask for the speed it wants.
+    public var panSpeeds: [Int: Double] = [:]
+    public var tiltSpeeds: [Int: Double] = [:]
 
     public func position(of value: Int, in table: [Int: Int]) -> Int? { table.first { $0.value == value }?.key }
 
     /// PTZOptics (and the other cameras built on the same VISCA firmware): 0x0990 counts is
-    /// 170 degrees, zoom runs 0 to 0x4000. The angle of view is an estimate for a 20x lens,
-    /// assuming it narrows evenly along the zoom range; it errs narrow on a 12x, which makes
-    /// auto tracking gentler, not jumpy.
+    /// 170 degrees, zoom runs 0 to 0x4000. Angle of view and speeds are the average of three
+    /// PTZOptics G2s (V63C, firmware 6.3.32) measured with Tools/visca_calibrate.py: picture
+    /// shift against pan counts at nine zoom positions, and position reads while driving at
+    /// each speed step. The three agreed within about 5%, and speeds don't change with zoom. The old estimate (a 20x lens narrowing evenly)
+    /// put the angle of view at about half the real one through the middle of the range,
+    /// where waist and close shots are, which set auto tracking overcorrecting.
     ///
     /// Exposure: the color temperature range is from PTZOptics' VISCA document. The shutter
     /// and iris tables are the ones PTZOptics has published for its earlier cameras; their
@@ -290,10 +300,47 @@ public struct VISCAUnits {
         shutter: [1: 30, 2: 60, 3: 90, 4: 100, 5: 125, 6: 180, 7: 250, 8: 350, 9: 500, 10: 725, 11: 1000,
                   12: 1500, 13: 2000, 14: 3000, 15: 4000, 16: 6000, 17: 10000],
         iris: [1: 1100, 2: 960, 3: 800, 4: 680, 5: 560, 6: 480, 7: 400, 8: 340, 9: 280, 10: 240, 11: 200, 12: 180],
-        gainMax: 14)
+        gainMax: 14,
+        fovTable: [(0, 63.65), (2048, 51.82), (4096, 41.01), (6144, 31.51), (8192, 22.77),
+                   (10240, 15.35), (12288, 9.73), (14336, 5.61), (16384, 1.80)],
+        panSpeeds: [1: 1.73, 2: 2.19, 3: 2.98, 4: 4.19, 5: 5.74, 6: 7.81, 8: 12.36, 10: 18.58,
+                    12: 26.80, 16: 44.30, 20: 69.11, 24: 93.61],
+        tiltSpeeds: [1: 1.66, 2: 2.23, 3: 2.98, 4: 4.19, 6: 7.72, 8: 12.32, 12: 25.98, 16: 43.78, 20: 66.98])
 
     public func fov(zoom: Int) -> Double {
-        wideFOV * pow(1 / zoomRatio, min(1, max(0, Double(zoom) / zoomMax)))
+        let z = min(zoomMax, max(0, Double(zoom)))
+        guard fovTable.count >= 2 else { return wideFOV * pow(1 / zoomRatio, z / zoomMax) }
+        // Between two measured points, evenly in log of the angle (the lens narrows by ratios).
+        for (a, b) in zip(fovTable, fovTable.dropFirst()) where z <= b.zoom {
+            let t = (z - a.zoom) / max(1, b.zoom - a.zoom)
+            return exp(log(a.deg) + (log(b.deg) - log(a.deg)) * min(1, max(0, t)))
+        }
+        return fovTable.last!.deg
+    }
+
+    /// The speed step that comes closest to a speed in degrees a second (by ratio), for pan or
+    /// tilt; nil when the speed is under about two thirds of the slowest step, so a tiny
+    /// correction holds still rather than lurching at the slowest speed.
+    public func step(for degPerSec: Double, tilt: Bool) -> Int? {
+        let table = tilt ? tiltSpeeds : panSpeeds
+        let maxStep = tilt ? 0x14 : 0x18
+        guard degPerSec > 0, let slowest = table[1] else { return nil }
+        if degPerSec < slowest * 0.65 { return nil }
+        var best = 1, bestErr = Double.infinity
+        for s in 1...maxStep {
+            guard let v = speed(s, table) else { continue }
+            let err = abs(log(v / degPerSec))
+            if err < bestErr { best = s; bestErr = err }
+        }
+        return best
+    }
+
+    /// A step's speed: measured, or filled in between the measured steps either side.
+    private func speed(_ s: Int, _ table: [Int: Double]) -> Double? {
+        if let v = table[s] { return v }
+        let below = table.keys.filter { $0 < s }.max(), above = table.keys.filter { $0 > s }.min()
+        guard let lo = below, let hi = above, let a = table[lo], let b = table[hi] else { return nil }
+        return exp(log(a) + (log(b) - log(a)) * Double(s - lo) / Double(hi - lo))
     }
 
     /// As a Canon reports it: pan and tilt in hundredths of a degree (right and up positive),
@@ -530,6 +577,15 @@ final class VISCALink: PTZLink {
     }
 
     func driveRaw(pan: Int, tilt: Int) {
+        // A camera with measured speeds gets the step closest to the speed asked for.
+        if !units.panSpeeds.isEmpty {
+            let ps = units.step(for: Double(abs(pan)) / 100, tilt: false)
+            let ts = units.step(for: Double(abs(tilt)) / 100, tilt: true)
+            let p: UInt8 = ps == nil ? 0x03 : (pan < 0 ? 0x01 : 0x02)
+            let t: UInt8 = ts == nil ? 0x03 : (tilt > 0 ? 0x01 : 0x02)
+            move(0, [0x81, 0x01, 0x06, 0x01, UInt8(ps ?? 1), UInt8(ts ?? 1), p, t, 0xFF], stop: ps == nil && ts == nil)
+            return
+        }
         func v(_ r: Int) -> Double { r == 0 ? 0 : (r < 0 ? -1 : 1) * min(1, (Double(abs(r)) / 10000).squareRoot() * 1.8) }
         drive(pan: v(pan), tilt: v(tilt))
     }
