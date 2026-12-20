@@ -15,6 +15,38 @@ struct SmallButton: View {
     }
 }
 
+/// One-push focus: the camera focuses once, on what it's pointed at, then holds there (so it
+/// never hunts during a shot). Ticks briefly once it has been told.
+struct FocusButton: View {
+    let camera: PTZCamera
+    /// Just the icon, for a monitor's corner.
+    var compact = false
+    @EnvironmentObject var ptz: PTZController
+    @State private var done = false
+
+    var body: some View {
+        Button {
+            // A VISCA camera holds where it lands; a Canon goes back to the mode it was in.
+            if camera.proto != .canonXC { ptz.autoFocus(false, camera: camera.id) }
+            ptz.focusOnce(camera: camera.id)
+            done = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { done = false }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: done ? "checkmark" : "camera.metering.center.weighted").font(.system(size: 12, weight: .bold))
+                if !compact { LabelText(done ? "Focusing" : "One-push focus", size: 11) }
+            }
+            .foregroundStyle(compact ? .white : T.ink)
+            .frame(maxWidth: compact ? nil : .infinity).frame(width: compact ? 30 : nil, height: compact ? 24 : 30)
+            .background(RoundedRectangle(cornerRadius: T.rSM).fill(compact ? Color.black.opacity(0.6) : (done ? T.accentSoft : Color.clear)))
+            .overlay(RoundedRectangle(cornerRadius: T.rSM).stroke(compact ? Color.white.opacity(0.35) : T.lineStrong))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressStyle())
+        .help("Focus \(camera.name) once, on what it's pointed at, then hold. On Live, the picture may go soft for a moment while it focuses.")
+    }
+}
+
 /// Drag anywhere in the circle; the camera moves faster the farther from the middle.
 struct Joystick: View {
     let onMove: (Double, Double) -> Void

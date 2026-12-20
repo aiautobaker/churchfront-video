@@ -178,7 +178,12 @@ struct BusMonitor: View {
             }
         }
         .overlay(alignment: .bottomTrailing) {
-            PadBadge(camera: ptz.cameras.first { $0.atemInput == input && input != nil }?.id).padding(T.s3)
+            let cam = ptz.cameras.first { $0.atemInput == input && input != nil && !$0.host.isEmpty }
+            HStack(spacing: T.s2) {
+                PadBadge(camera: cam?.id)
+                if let cam { FocusButton(camera: cam, compact: true) }
+            }
+            .padding(T.s3)
         }
         .aspectRatio(16 / 9, contentMode: .fit)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -289,7 +294,8 @@ struct FramePanel: View {
                     .frame(width: 170, height: 170)
                 ZoomRocker { ptz.zoom($0) }.frame(width: 44, height: 170)
                 VStack(alignment: .leading, spacing: T.s2) {
-                    SmallButton("Focus") { ptz.focusOnce() }.frame(width: 140)
+                    if let t = target { FocusButton(camera: t).frame(width: 140) }
+                    else { SmallButton("One-push focus") {}.frame(width: 140) }
                     if let t = target { TrackButton(camera: t).frame(width: 140) }
                     if let t = target, !ptz.online.contains(t.id) {
                         Text("Not answering").font(.sans(11, .semibold)).foregroundStyle(T.warning)

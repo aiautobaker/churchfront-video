@@ -73,8 +73,13 @@ struct TrackedPerson {
     var box: CGRect
     /// Between the eyes (or the nose, or the ears).
     var eye: CGPoint
-    /// Eyes to shoulders, as a share of frame height. Nil when the body landmarks aren't clear.
+    /// How big they are: eyes to shoulders as a share of frame height, standing straight (see
+    /// PersonSize). Nil when the body landmarks aren't clear.
     var scale: Double?
+    /// Shoulders, arms and hands: how much of the frame's width they take, and whether they
+    /// run out of it.
+    var reach = 0.0
+    var reachCut = false
     var hipsInShot = false
     var anklesInShot = false
     /// -1 facing left in the picture, 1 facing right, 0 toward the camera or unclear.
@@ -119,7 +124,9 @@ final class AutoTracker: ObservableObject {
         var started = Date()
         var lastFrame = Date()
         var manualZoomAt: Date?
-        var panning = false, tilting = false, zooming = false
+        var panning = false, tilting = false
+        /// The way a tilt nudge is going: 1 up, -1 down, 0 none (see TiltNudge).
+        var nudge = 0
         /// Pan and tilt last sent, in the camera's units (hundredths of a degree a second).
         var sentPan = 0.0, sentTilt = 0.0, sentZoom = 0.0
         var panDir = 0, panDirSince = Date()
@@ -138,10 +145,13 @@ final class AutoTracker: ObservableObject {
         var polling = false
         /// Recent measured positions (degrees), for how fast the camera really moved.
         var polls: [(at: Date, pan: Double, tilt: Double)] = []
-        /// Zoom hold, kept calm: when the size first looked wrong, and the last zoom's end and direction.
-        var zoomWrongSince: Date?
-        var zoomEnded = Date.distantPast
-        var zoomDir = 0
+        /// What the last few seconds showed of them, and the zoom that frames that.
+        var composer = ShotComposer()
+        var zoom = ZoomHold()
+        /// The size was picked (not the volunteer's own zoom), so a close shot may leave room.
+        var picked = false
+        /// Angle of view as read, for what it was when a picture was taken and what it is now.
+        var views: [(at: Date, view: Double)] = []
         /// For the first moments, the size to hold follows the (smoothed) size they're at.
         var holdLearnUntil = Date.distantPast
         /// Walking: the direction they've been clearly moving, and since when.
@@ -212,7 +222,7 @@ final class AutoTracker: ObservableObject {
         }
         s.pick = point
         s.asked = size
-        if let a = s.asked { s.size = a }
+        if let a = s.asked { s.size = a; s.picked = true; s.zoom.go() }
         sessions[camera.id] = s
         cameras[camera.id] = camera
         if let done { waiters[camera.id, default: []].append(done) }
@@ -229,12 +239,10 @@ final class AutoTracker: ObservableObject {
         guard var s = sessions[id] else { return }
         s.asked = size
         s.size = size
-        s.holdScale = size.scale
+        s.holdScale = nil
+        s.picked = true
         s.manualZoomAt = nil
-        // A size picked on purpose reframes now, without the usual wait.
-        s.zoomWrongSince = .distantPast
-        s.zoomEnded = .distantPast
-        s.zoomDir = 0
+        s.zoom.go()  // a size picked on purpose reframes now, without the usual wait
         sessions[id] = s
     }
 
@@ -257,7 +265,8 @@ final class AutoTracker: ObservableObject {
     private func manualZoom(_ id: UUID) {
         guard var s = sessions[id] else { return }
         s.manualZoomAt = Date()
-        s.zooming = false
+        s.zoom.stop(Date())
+        s.picked = false
         s.sentZoom = 0
         sessions[id] = s
     }
@@ -282,7 +291,9 @@ final class AutoTracker: ObservableObject {
         let pose = VNDetectHumanBodyPoseRequest()
         let rects = VNDetectHumanRectanglesRequest()
         rects.upperBodyOnly = true
-        do { try VNImageRequestHandler(cgImage: img).perform([pose, rects]) } catch { return [] }
+        let faces = VNDetectFaceRectanglesRequest()
+        do { try VNImageRequestHandler(cgImage: img).perform([pose, rects, faces]) } catch { return [] }
+        let shape = Double(img.width) / Double(max(1, img.height))
 
         var found: [TrackedPerson] = []
         for o in pose.results ?? [] {
@@ -304,23 +315,34 @@ final class AutoTracker: ObservableObject {
             let shoulders = mid(ls, rs) ?? at(.neck)
             let all = pts.values.filter { $0.confidence >= 0.3 }.map { CGPoint(x: $0.location.x, y: 1 - $0.location.y) }
             guard let minX = all.map(\.x).min(), let maxX = all.map(\.x).max(), let maxY = all.map(\.y).max() else { continue }
-            // Shot size in one unit (the eyes-to-shoulders drop), measured from the longest span in
-            // view, since a small span is only a few pixels on a wide shot: eyes to ankles (about
-            // 7.8 times eyes to shoulders on a standing adult), eyes to hips (about 3.7 times;
-            // both measured on the stage cameras with Vision's own joints),
-            // else eyes to shoulders. Taking the larger of the long spans keeps someone sitting
-            // down (whose eyes-to-ankles is shorter) from looking far away.
+            // Shot size from everything in view, so a bowed head, a turned body or sitting down
+            // doesn't make them look far away (see PersonSize).
             let hip = mid(at(.leftHip), at(.rightHip)) ?? at(.root)
             let ankle = mid(at(.leftAnkle), at(.rightAnkle))
-            var long: [Double] = []
-            if let a = ankle, a.y - eye.y > 0.05 { long.append(Double(a.y - eye.y) / 7.8) }
-            if let h = hip, h.y - eye.y > 0.03 { long.append(Double(h.y - eye.y) / 3.7) }
-            let short = shoulders.map { Double($0.y - eye.y) }.flatMap { $0 > 0.01 ? $0 : nil }
-            let scale: Double? = long.max() ?? short
+            func span(_ a: CGPoint?, _ b: CGPoint?) -> Double? {
+                guard let a, let b else { return nil }
+                return hypot(Double(a.x - b.x) * shape, Double(a.y - b.y))
+            }
+            var cues = PersonSize.Cues()
+            if let a = ankle, a.y - eye.y > 0.05 { cues.eyesToAnkles = Double(a.y - eye.y) }
+            if let h = hip, h.y - eye.y > 0.03 { cues.eyesToHips = Double(h.y - eye.y) }
+            cues.eyesToShoulders = shoulders.map { Double($0.y - eye.y) }.flatMap { $0 > 0.01 ? $0 : nil }
+            cues.torso = shoulders == nil ? nil : span(shoulders, hip)
+            cues.shoulderWidth = span(ls, rs)
+            cues.faceHeight = (faces.results ?? []).map(\.boundingBox)
+                .first { CGRect(x: $0.minX, y: 1 - $0.maxY, width: $0.width, height: $0.height).insetBy(dx: -0.02, dy: -0.03).contains(eye) }
+                .map { Double($0.height) }
+            let scale = PersonSize.unit(cues)
             // Top of the head is about half the eyes-to-shoulders drop above the eyes.
             let top = eye.y - CGFloat(scale ?? 0.05) * 0.6
             var p = TrackedPerson(box: CGRect(x: minX, y: top, width: max(0.02, maxX - minX), height: max(0.02, maxY - top)),
                                   eye: eye, scale: scale)
+            // The room they take side to side: shoulders, arms and hands, not just the trunk.
+            let upper = [eye, ls, rs, at(.leftElbow), at(.rightElbow), at(.leftWrist), at(.rightWrist)].compactMap { $0?.x }
+            if let a = upper.min(), let b = upper.max() {
+                p.reach = Double(b - a)
+                p.reachCut = (a < 0.02 || b > 0.98) && ls != nil && rs != nil
+            }
             p.hipsInShot = at(.root) != nil || at(.leftHip) != nil || at(.rightHip) != nil
             p.anklesInShot = at(.leftAnkle) != nil || at(.rightAnkle) != nil
             // Facing: the nose sits off the line between the shoulders on the side they face.
@@ -373,7 +395,7 @@ final class AutoTracker: ObservableObject {
                 // Frame as asked; otherwise keep the shot the volunteer set up: its size class for
                 // headroom and lead room, and its exact size to hold (no zoom at the start).
                 s.size = s.asked ?? pick.size ?? .waist
-                s.holdScale = s.asked != nil ? s.size.scale : pick.scale
+                s.holdScale = s.asked != nil ? nil : pick.scale
                 s.holdLearnUntil = now.addingTimeInterval(1.5)
                 s.lastSeen = now
                 s.phase = .following
@@ -448,14 +470,14 @@ final class AutoTracker: ObservableObject {
         if let m = s.manualZoomAt {
             if now.timeIntervalSince(m) > 0.8 {
                 s.manualZoomAt = nil
-                if let sc = s.scale {
+                if let sc = s.composer.unit.map({ $0 / (s.fov * 9 / 16) }) ?? person.scale {
                     s.holdScale = sc
                     s.size = ShotSize.classify(scale: sc, anklesInShot: person.anklesInShot, hipsInShot: person.hipsInShot) ?? s.size
                 }
             }
         }
         let size = s.size
-        if s.asked == nil, now < s.holdLearnUntil, let sc = s.scale { s.holdScale = sc }
+        if !s.picked, s.manualZoomAt == nil, now < s.holdLearnUntil, let sc = s.scale { s.holdScale = sc }
 
         // Lead room: walking one way (the camera has been panning that way a while) wins over
         // which way they face. Eased so the frame doesn't jump when they turn.
@@ -549,49 +571,51 @@ final class AutoTracker: ObservableObject {
             return (min(10000, max(20, abs(raw))) / 10).rounded() * 10 * (raw < 0 ? -1 : 1)
         }
         let pan = units(rx, fovX, s.gainPan)
-        let tilt = units(ry, fovY, s.gainTilt)
-        TrackLog.shared.write(String(format: "%.3f,%@,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.0f,%.0f,%.2f,%d,%.3f,%.3f",
-            now.timeIntervalSince1970, cameras[s.camera]?.name ?? "?", eye.x, ex, ey, s.imgVX, s.moveX, camX, rx,
-            s.fov, s.gainPan, pan, tilt, urgency, s.panning ? 1 : 0, box.minX, box.maxX))
-
+        var tilt = units(ry, fovY, s.gainTilt)
+        // A camera that can't tilt slowly enough for small corrections makes them as nudges.
+        if let slowest = ptz.slowestTilt(camera: s.camera) {
+            if !tiltOn { s.nudge = 0; tilt = 0 }
+            else if walkVY != 0 {
+                s.nudge = 0
+                if abs(tilt) < slowest * 65 { tilt = 0 }  // slower than it can go: it would hold still
+            } else {
+                let left = ey * fovY - TiltNudge.unseen(s.sentLog.map { ($0.at, $0.tilt / 100) }, now: now, delay: latency)
+                s.nudge = TiltNudge.direction(left: left, frame: fovY, dead: size.deadY, slowest: slowest, going: s.nudge)
+                let pull = min(1.6, (tune.correction ?? 1.2) * k) * abs(left)
+                tilt = Double(s.nudge) * (max(slowest, pull) * 100).rounded()
+            }
+        }
         // Walking direction (the way the camera is following), for lead room.
         let d = pan > 150 ? 1 : (pan < -150 ? -1 : 0)
         if d != s.panDir { s.panDir = d; s.panDirSince = now }
 
-        // Hold the shot size as they come nearer or move away, calmly: only when the size has
-        // been clearly wrong (over about a third) for 1.5 s, slowly, with a rest of 2 s after
-        // each zoom and no reversing within 5 s, so turning, bending or nodding never sets it
-        // hunting in and out.
-        var zoom = 0.0
-        if config.trackZoom, s.manualZoomAt == nil, let hold = s.holdScale, let sc = s.scale, person.scale != nil {
-            let r = log(hold / sc)             // positive: they look too small, zoom in
-            let dir = r > 0 ? 1 : -1
-            if s.zooming {
-                if abs(r) < 0.08 || (dir != s.zoomDir) {
-                    s.zooming = false; s.zoomEnded = now; s.zoomWrongSince = nil
-                }
-            } else if abs(r) > (tune.zoomThreshold ?? 0.3) {
-                if s.zoomWrongSince == nil { s.zoomWrongSince = now }
-                let settled = now.timeIntervalSince(s.zoomEnded) > 2
-                let reversing = dir != s.zoomDir && now.timeIntervalSince(s.zoomEnded) < 5
-                if now.timeIntervalSince(s.zoomWrongSince!) > (tune.zoomWait ?? 1.5), settled, !reversing {
-                    s.zooming = true; s.zoomDir = dir
-                }
-            } else {
-                s.zoomWrongSince = nil
-            }
-            if s.zooming {
-                let v = min(0.45, max(0.04, abs(r) * 0.3))  // faster when far off, gentle near the size
-                zoom = ((r > 0 ? v : -v) * 50).rounded() / 50
-            }
-        } else if s.zooming {
-            s.zooming = false; s.zoomEnded = now
+        // How big they are and how much room they take, in degrees, from pictures taken while
+        // the zoom was still (during a zoom there's no telling which view a picture had).
+        let taken = now.addingTimeInterval(-latency)
+        let around = s.views.filter { $0.at > taken.addingTimeInterval(-0.4) }.map(\.view)
+        if s.sentZoom == 0, let lo = around.min(), let hi = around.max(), hi / lo < 1.02 {
+            s.composer.saw(unit: person.scale, width: person.reach, cut: person.reachCut, view: lo, at: now)
         }
+        // Hold the shot as they come nearer, move away or start using their hands, calmly: only
+        // when it has been clearly wrong for a while, so turning or nodding never sets it hunting.
+        var zoom = 0.0
+        let room = s.picked && size == .shoulders
+        let want = s.composer.view(size: s.holdScale ?? size.scale, room: room)
+        if config.trackZoom, s.manualZoomAt == nil, let want,
+           let view = ZoomHold.viewNow(s.views, zooming: s.zoom.zooming, now: now) {
+            zoom = s.zoom.speed(view: view, want: want, now: now, threshold: tune.zoomThreshold ?? 0.3, wait: tune.zoomWait ?? 1.5)
+        } else {
+            s.zoom.stop(now)
+        }
+        TrackLog.shared.write(String(format: "%.3f,%@,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.0f,%.0f,%.2f,%d,%.3f,%.3f,%@,%.3f,%.3f,%.2f,%.2f",
+            now.timeIntervalSince1970, cameras[s.camera]?.name ?? "?", eye.x, ex, ey, s.imgVX, s.moveX, camX, rx,
+            s.fov, s.gainPan, pan, tilt, urgency, s.panning ? 1 : 0, box.minX, box.maxX,
+            size.rawValue, person.scale ?? 0, person.reach, want ?? 0, zoom))
         send(&s, pan, tilt, zoom)
     }
 
     private func hold(_ s: inout Session) {
-        s.panning = false; s.tilting = false; s.zooming = false
+        s.panning = false; s.tilting = false; s.zoom.stop(Date()); s.nudge = 0
         send(&s, 0, 0, 0)
     }
 
@@ -634,7 +658,11 @@ final class AutoTracker: ObservableObject {
             s.polling = false
             if let pos {
                 let now = Date()
-                if pos.zoom > 50 { s.fov = Double(pos.zoom) / 100 }
+                if pos.zoom > 50 {
+                    s.fov = Double(pos.zoom) / 100
+                    s.views.append((now, s.fov))
+                    if s.views.count > 12 { s.views.removeFirst(s.views.count - 12) }
+                }
                 let pan = Double(pos.pan) / 100, tilt = Double(pos.tilt) / 100
                 if let last = s.lastPos {
                     let dt = now.timeIntervalSince(last.at)
@@ -679,6 +707,32 @@ final class AutoTracker: ObservableObject {
     private func dist(_ a: CGPoint, _ b: CGPoint) -> Double { hypot(a.x - b.x, a.y - b.y) }
 }
 
+/// Small tilt corrections on a camera whose slowest speed is too fast for them. A PTZOptics G2
+/// can't tilt slower than 1.66 degrees a second, a fifth of a waist shot's height every second,
+/// so asking for the gentle speed a small correction needs gets nothing at all. Instead it goes
+/// at its slowest for just long enough, then stops. The picture runs behind, so what it has
+/// been told to do but can't be seen yet counts as done; without that it would overshoot.
+enum TiltNudge {
+    /// Degrees of tilt (up positive) already asked for that the picture doesn't show yet.
+    /// `sent` is each change of speed, in degrees a second, oldest first.
+    static func unseen(_ sent: [(at: Date, speed: Double)], now: Date, delay: Double) -> Double {
+        let from = now.addingTimeInterval(-delay)
+        var total = 0.0
+        for (i, e) in sent.enumerated() {
+            let start = max(from, e.at), end = i + 1 < sent.count ? sent[i + 1].at : now
+            if end > start { total += e.speed * end.timeIntervalSince(start) }
+        }
+        return total
+    }
+
+    /// Which way to go now: 1 up, -1 down, 0 hold. Starts only for an error worth a nudge of
+    /// 0.4 s or more (and at least 7% of the frame), and stops just short of the mark.
+    static func direction(left: Double, frame: Double, dead: Double, slowest: Double, going: Int) -> Int {
+        if going != 0, left * Double(going) >= slowest * 0.1 { return going }
+        return abs(left) > max(max(dead, 0.07) * frame, slowest * 0.4) ? (left > 0 ? 1 : -1) : 0
+    }
+}
+
 extension CGRect {
     var center: CGPoint { CGPoint(x: midX, y: midY) }
 }
@@ -700,7 +754,7 @@ final class TrackLog {
     func write(_ line: String) {
         if handle == nil || lines > 20000 {
             try? handle?.close()
-            let head = "time,camera,eye_x,err_x,err_y,picture_vx,person_vx,camera_vx_then,want_vx,fov_deg,pan_gain,pan_sent,tilt_sent,edge_urgency,panning,box_min_x,box_max_x\n"
+            let head = "time,camera,eye_x,err_x,err_y,picture_vx,person_vx,camera_vx_then,want_vx,fov_deg,pan_gain,pan_sent,tilt_sent,edge_urgency,panning,box_min_x,box_max_x,shot,size,reach,want_view,zoom\n"
             FileManager.default.createFile(atPath: url.path, contents: Data(head.utf8))
             handle = try? FileHandle(forWritingTo: url)
             handle?.seekToEndOfFile()

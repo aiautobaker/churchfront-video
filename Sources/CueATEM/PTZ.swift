@@ -1261,6 +1261,13 @@ public final class PTZController: ObservableObject {
     /// degree a second), signed, without counting as a manual move.
     public func trackDriveRaw(pan: Int, tilt: Int, camera: UUID) { with(camera) { $0.driveRaw(pan: pan, tilt: tilt) } }
 
+    /// The slowest a camera can tilt, in degrees a second, where that's too fast for small
+    /// framing corrections (VISCA speed steps); nil for a camera with fine speeds (Canon).
+    public func slowestTilt(camera id: UUID) -> Double? {
+        guard let c = cameras.first(where: { $0.id == id }), c.proto != .canonXC else { return nil }
+        return VISCAUnits.ptzOptics.tiltSpeeds[1]
+    }
+
     /// Where a camera is now (Canon: pan and tilt in hundredths of a degree, zoom as the
     /// horizontal angle of view in hundredths of a degree), on main; nil if it can't say.
     public func readPosition(camera: UUID, _ done: @escaping (PTZPosition?) -> Void) {
