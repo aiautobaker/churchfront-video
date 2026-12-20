@@ -991,6 +991,7 @@ struct TrackButton: View {
             .disabled(CameraPicture.of(camera, store) == nil)
             .help(s == nil ? "Follow the person in the middle of the shot. Or click someone on the Next picture. Moving the joystick stops tracking."
                            : "Stop following. Moving the joystick or recalling a shot also stops it.")
+            TrackAreaButton(camera: camera)
             if let s {
                 // The follow shot: tap to reframe. The highlighted one is what it's framing to.
                 HStack(spacing: 2) {
@@ -1061,6 +1062,7 @@ struct TrackingBadge: View {
         case .following: return "Following"
         case .searching: return "Lost sight, holding"
         case .lost: return "Lost them, looking"
+        case .outside: return "Outside the area, holding"
         case nil: return nil
         }
     }

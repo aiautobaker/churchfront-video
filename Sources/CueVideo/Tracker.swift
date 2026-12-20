@@ -101,7 +101,9 @@ struct TrackedPerson {
 final class AutoTracker: ObservableObject {
     static let shared = AutoTracker()
 
-    enum Phase: String { case starting, following, searching, lost }
+    /// `outside`: the person being followed is outside the camera's tracking area, so the
+    /// camera holds where it is until they come back in.
+    enum Phase: String { case starting, following, searching, lost, outside }
 
     struct Session {
         let camera: UUID
@@ -186,6 +188,13 @@ final class AutoTracker: ObservableObject {
 
     private var ptz: PTZController { Booth.shared.ptz }
     private var config: CueConfig { Booth.shared.store.config }
+
+    /// A camera's tracking area as set now (it can change while tracking runs).
+    private func area(_ id: UUID) -> TrackArea { ptz.cameras.first { $0.id == id }?.area ?? .full }
+
+    /// How far back inside the area someone who stepped out must come before the camera
+    /// follows them again, so it doesn't start and stop as they stand on the edge.
+    static let areaReturn = 0.03
 
     private init() {}
 
@@ -378,14 +387,22 @@ final class AutoTracker: ObservableObject {
         s.lastFrame = now
 
         if s.target == nil {
+            // Only someone inside the tracking area can be picked.
+            let area = area(id)
+            let inside = people.filter { area.contains($0.box.center) }
             let pick: TrackedPerson?
             if s.person != nil {
                 // Someone named in the stage scan: whoever looks like them, wherever they stand.
-                pick = IdentityMatch.find(people.map { $0.appearance?.distance(to: s.gallery) }).map { people[$0] }
+                pick = IdentityMatch.find(inside.map { $0.appearance?.distance(to: s.gallery) }).map { inside[$0] }
+            } else if let p = s.pick {
+                // A click: the person under it, or nearest it. Someone outside the area isn't
+                // followed, and nor is anyone else in their place.
+                let hit = people.first { $0.box.contains(p) } ?? people.min { dist($0.box.center, p) < dist($1.box.center, p) }
+                pick = hit.flatMap { area.contains($0.box.center) ? $0 : nil }
             } else {
-                // First sight: take the person under the click, or nearest it (the middle by default).
-                let p = s.pick ?? CGPoint(x: 0.5, y: 0.5)
-                pick = people.first { $0.box.contains(p) } ?? people.min { dist($0.box.center, p) < dist($1.box.center, p) }
+                // First sight: the person nearest the middle of the area.
+                let p = area.rect.center
+                pick = inside.min { dist($0.box.center, p) < dist($1.box.center, p) }
             }
             if let pick {
                 s.target = pick
@@ -423,12 +440,20 @@ final class AutoTracker: ObservableObject {
             learn(&s, next, candidates, i, sure: sure, reach: reach, gone: gone, now: now)
             s.target = next
             s.lastSeen = now
-            s.phase = .following
             let o = s.eye ?? next.eye
             s.eye = CGPoint(x: o.x + (next.eye.x - o.x) * 0.5, y: o.y + (next.eye.y - o.y) * 0.4)
             if let n = next.scale { s.scale = s.scale.map { $0 + (n - $0) * 0.08 } ?? n }
             if let z = next.size { s.seen = z }
-            steer(&s, next)
+            // Outside the tracking area: keep knowing who and where they are, but hold the
+            // camera rather than chase them. Back clearly inside, it follows again.
+            let inset = s.phase == .outside ? Self.areaReturn : 0
+            if area(id).contains(next.box.center, inset: inset) {
+                s.phase = .following
+                steer(&s, next)
+            } else {
+                if s.phase != .outside { hold(&s) }
+                s.phase = .outside
+            }
         } else {
             if gone > 0.6 { hold(&s) }
             s.phase = gone > 5 ? .lost : .searching
@@ -458,7 +483,10 @@ final class AutoTracker: ObservableObject {
     }
 
     private func notFound(_ s: Session) -> String {
-        s.person.map { "Can't see \($0) in the picture." } ?? "No one is in the picture."
+        let limited = !area(s.camera).isFull && !s.people.isEmpty
+        if let name = s.person { return limited ? "Can't see \(name) inside the tracking area." : "Can't see \(name) in the picture." }
+        if limited { return s.pick != nil ? "That person is outside the tracking area." : "No one is inside the tracking area." }
+        return "No one is in the picture."
     }
 
     /// Pan, tilt and zoom toward the framing for this shot size.
@@ -643,6 +671,8 @@ final class AutoTracker: ObservableObject {
             sessions[id] = s
         }
         for (id, s) in sessions where s.target == nil && now.timeIntervalSince(s.started) > 4 {
+            // People in view but none to pick: say why (outside the tracking area, say).
+            if !s.people.isEmpty { finish(id, notFound(s)); continue }
             finish(id, s.person.map { "Can't see \($0) in the picture, or the picture isn't coming in." } ?? "No one is in the picture, or the picture isn't coming in.")
         }
     }

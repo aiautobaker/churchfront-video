@@ -126,40 +126,48 @@ private struct TrackedPicture: View {
     let waiting: String
     var onPick: ((CGPoint) -> Void)?
     @ObservedObject private var tracker = AutoTracker.shared
+    @ObservedObject private var areaEditor = TrackAreaEditor.shared
 
     var body: some View {
         GeometryReader { g in
             let box = fitted(g.size)
             ZStack {
-                Color.black
-                if let image {
-                    Image(decorative: image, scale: 1).resizable().aspectRatio(contentMode: .fit)
-                }
-                if let s = tracker.sessions[camera.id], let t = s.target?.box {
-                    let r = CGRect(x: box.minX + t.minX * box.width, y: box.minY + t.minY * box.height,
-                                   width: t.width * box.width, height: t.height * box.height)
-                    let color = s.phase == .following ? T.accent : T.warning
-                    RoundedRectangle(cornerRadius: 4).stroke(color, style: StrokeStyle(lineWidth: 2, dash: s.phase == .following ? [] : [5, 4]))
-                        .frame(width: r.width, height: r.height)
-                        .position(x: r.midX, y: r.midY)
-                        .animation(.linear(duration: 0.1), value: t)
-                }
-                if !live {
-                    VStack(spacing: T.s1) {
-                        ProgressView().controlSize(.small)
-                        Text(image == nil ? waiting : "Picture stopped").font(.sans(11)).foregroundStyle(T.inkMuted)
-                            .lineLimit(1).minimumScaleFactor(0.7)
+                ZStack {
+                    Color.black
+                    if let image {
+                        Image(decorative: image, scale: 1).resizable().aspectRatio(contentMode: .fit)
                     }
-                    .padding(T.s2)
-                    .background(RoundedRectangle(cornerRadius: T.rMD).fill(Color.black.opacity(0.6)))
+                    if let s = tracker.sessions[camera.id], let t = s.target?.box {
+                        let r = CGRect(x: box.minX + t.minX * box.width, y: box.minY + t.minY * box.height,
+                                       width: t.width * box.width, height: t.height * box.height)
+                        let color = s.phase == .following ? T.accent : T.warning
+                        RoundedRectangle(cornerRadius: 4).stroke(color, style: StrokeStyle(lineWidth: 2, dash: s.phase == .following ? [] : [5, 4]))
+                            .frame(width: r.width, height: r.height)
+                            .position(x: r.midX, y: r.midY)
+                            .animation(.linear(duration: 0.1), value: t)
+                    }
+                    if !live {
+                        VStack(spacing: T.s1) {
+                            ProgressView().controlSize(.small)
+                            Text(image == nil ? waiting : "Picture stopped").font(.sans(11)).foregroundStyle(T.inkMuted)
+                                .lineLimit(1).minimumScaleFactor(0.7)
+                        }
+                        .padding(T.s2)
+                        .background(RoundedRectangle(cornerRadius: T.rMD).fill(Color.black.opacity(0.6)))
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture(coordinateSpace: .local) { p in
+                    guard let onPick, box.width > 0, box.contains(p) else { return }
+                    onPick(CGPoint(x: (p.x - box.minX) / box.width, y: (p.y - box.minY) / box.height))
+                }
+                .allowsHitTesting(onPick != nil)
+                // The tracking area, while it's being set up. Its edges can be dragged even where
+                // a click on the picture does nothing (the Live monitor).
+                if areaEditor.isShowing(camera.id), image != nil {
+                    TrackAreaOverlay(camera: camera.id, box: box)
                 }
             }
-            .contentShape(Rectangle())
-            .onTapGesture(coordinateSpace: .local) { p in
-                guard let onPick, box.width > 0, box.contains(p) else { return }
-                onPick(CGPoint(x: (p.x - box.minX) / box.width, y: (p.y - box.minY) / box.height))
-            }
-            .allowsHitTesting(onPick != nil)
         }
     }
 

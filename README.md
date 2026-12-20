@@ -107,6 +107,12 @@ The Close / Waist / Full buttons under Track reframe the shot. Zooming by hand k
 
 The preview runs slightly behind real time, so tracking suits someone walking the stage, not running. Follow speed (0.5 to 2), tilt on/off and zoom-to-hold-size are in Setup and the config file (`trackSpeed`, `trackTilt`, `trackZoom`). The framing numbers live in `ShotSize` in `Tracker.swift`. Claude can use `start_tracking`, `set_tracking_shot` and `stop_tracking`.
 
+### Tracking area
+
+Each camera can have a **tracking area**: a rectangle inside its picture, set by four margins (left, right, top and bottom). Tracking only starts on someone inside it, and if the person being followed walks out of it, the camera stops and holds where it is (the badge says "Outside the area, holding") instead of chasing them. When they come clearly back inside, it follows again. A person counts as inside while the middle of their outline is. The area is part of the picture, not the stage, so it moves with the camera.
+
+Under Track, **Tracking area** shows it on that camera's pictures: the outside dimmed, the area outlined, and a handle on each edge to drag (on pictures big enough to aim at; small tiles only show it). The strip along the bottom gives the margins, with **Reset** (the whole picture again) and **Done** (hide it; the area stays set). The button reads "Area: set" while an area is narrowed. In the config file it's `trackArea` on a camera, such as `"trackArea": { "left": 0.1, "right": 0.1, "top": 0, "bottom": 0.2 }`, each a share of the picture; left out, or all zero, it's the whole picture. `get_status` shows it as `tracking_area`.
+
 ### Telling people apart
 
 Tracking keeps to one person by what they look like (clothes, build and colouring, worked out on this Mac with Apple's Vision framework), as well as by where they were. When two people cross it stays with the one it was following. After losing sight it waits for that person and does not pick up whoever is nearest; the badge says "Lost them, looking" until they're back, and clicking a person on the picture follows them instead. It is not face recognition and stores nothing between runs. People dressed alike are harder to tell apart: then it carries on by position while they're in sight.

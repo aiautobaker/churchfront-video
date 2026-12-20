@@ -50,9 +50,15 @@ public struct PTZCamera: Codable, Identifiable, Hashable {
     public var presetNames: [Int: String] = [:]
     /// Shots saved in CueVideo (not on the camera), in button order.
     public var shots: [PTZShot] = []
+    /// Where in this camera's picture auto tracking may follow someone. Nil (left out of the
+    /// config file) is the whole picture.
+    public var trackArea: TrackArea?
     public init() {}
 
-    private enum Keys: String, CodingKey { case id, name, host, port, proto, atemInput, firstPreset, presetNames, shots }
+    /// The tracking area, the whole picture when none is set.
+    public var area: TrackArea { trackArea ?? .full }
+
+    private enum Keys: String, CodingKey { case id, name, host, port, proto, atemInput, firstPreset, presetNames, shots, trackArea }
 
     /// Lenient, so a camera can be written by hand (or by Claude) in the config file:
     /// only `host` is needed, everything else has a sensible default. The port follows
@@ -68,6 +74,7 @@ public struct PTZCamera: Codable, Identifiable, Hashable {
         firstPreset = try c.decodeIfPresent(Int.self, forKey: .firstPreset) ?? 0
         presetNames = try c.decodeIfPresent([Int: String].self, forKey: .presetNames) ?? [:]
         shots = try c.decodeIfPresent([PTZShot].self, forKey: .shots) ?? []
+        trackArea = try c.decodeIfPresent(TrackArea.self, forKey: .trackArea).flatMap { $0.isFull ? nil : $0 }
     }
 }
 
